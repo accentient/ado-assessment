@@ -1,3 +1,7 @@
+# Per-client settings (including PATs) and reports, one folder per client:
+# clients/<client>/<client>.ps1 made from src/ClientTemplate.ps1. Never commit them.
+clients/
+
 # Project lists for AssessProjects -CsvPath. They name a client's projects.
 projects.csv
 
@@ -19,11 +23,7 @@ TestResults/
 Thumbs.db
 .DS_Store
 
-# Local notes and internal working docs. README and the community health files
-# stay public.
+# Local notes and internal working docs. README and CHANGELOG stay public.
 /*.md
 !README.md
 !CHANGELOG.md
-!CODE_OF_CONDUCT.md
-!CONTRIBUTING.md
-!SECURITY.md

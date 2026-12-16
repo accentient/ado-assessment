@@ -9,7 +9,7 @@ body:
         names, email addresses, group memberships, and access levels. Replace them with placeholders
         before posting.
 
-        Found a security problem? Do not open an issue. See [SECURITY.md](https://github.com/accentient/ado-assessment/blob/main/SECURITY.md).
+        Found a security problem? Do not open an issue. See the [Security](https://github.com/accentient/ado-assessment#security) section of the README.
 
   - type: input
     id: powershell

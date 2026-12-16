@@ -1,5 +1,5 @@
 ##################################################################################################
-# End-to-end tests for AssessProjects.ps1.
+# End-to-end tests for AssessADO.ps1.
 #
 # A full assessment runs against "contoso", the fake organization in tests/FakeAdo.ps1, with only
 # Invoke-WebRequest and Get-AdoPat mocked. Everything between them is the real script: paging,
@@ -12,10 +12,10 @@
 ##################################################################################################
 
 BeforeAll {
-  $script:scriptPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'src/AssessProjects.ps1'
+  $script:scriptPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'src/AssessADO.ps1'
 
   # Load the functions without running Main.
-  $global:AssessProjectsLoadFunctionsOnly = $true
+  $global:AssessAdoLoadFunctionsOnly = $true
   . $script:scriptPath
   . (Join-Path $PSScriptRoot 'FakeAdo.ps1')
 
@@ -32,7 +32,7 @@ BeforeAll {
 
 AfterAll {
   # Leave the session as we found it, or the next F5 on the script would skip Main.
-  Remove-Variable -Name AssessProjectsLoadFunctionsOnly -Scope Global -ErrorAction SilentlyContinue
+  Remove-Variable -Name AssessAdoLoadFunctionsOnly -Scope Global -ErrorAction SilentlyContinue
 }
 
 Describe 'A full assessment of a fake organization' {
@@ -265,5 +265,44 @@ Describe 'Test-AdoConnection' {
     Test-AdoConnection
     Should -Invoke Write-Host -ParameterFilter { $Object -eq 'Connected to contoso as Avery Park (avery@contoso.example)' }
     Should -Invoke Write-Host -ParameterFilter { $Object -eq '2 project(s) visible: Legacy, Portfolio' }
+  }
+}
+
+Describe 'Running from a client file''s parameters' {
+
+  BeforeAll {
+    # Like Use-FakeOrganization, but Get-AdoPat is left as the guard that throws: the PAT must
+    # come from the parameter, never from Windows Credential Manager.
+    Reset-FakeAdo
+    Mock Invoke-WebRequest { Invoke-FakeAdo -Uri $Uri -Headers $Headers -Method $Method }
+    Mock Write-Host { }
+    $script:clientFolder = Join-Path $TestDrive 'reports/contoso'
+    $script:clientResults = Invoke-AdoAssessment -Organization 'contoso' -Pat 'client-pat' -Projects 'Portfolio' -ReportFolder $script:clientFolder
+  }
+
+  It 'assesses the projects asked for' {
+    @($script:clientResults.Name) | Should -Be @('Portfolio')
+  }
+
+  It 'authenticates every request with the PAT passed in' {
+    $expected = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(':client-pat'))
+    $script:FakeRequests.Count | Should -BeGreaterThan 0
+    @($script:FakeRequests | Where-Object Authorization -ne $expected) | Should -BeNullOrEmpty
+    @($script:FakeRequests | Where-Object Method -ne 'Get') | Should -BeNullOrEmpty
+  }
+
+  It 'writes the report and JSON to the client''s report folder' {
+    @(Get-ChildItem -Path $script:clientFolder -Filter 'ADO-Assessment-*.md').Count | Should -Be 1
+    @(Get-ChildItem -Path $script:clientFolder -Filter 'ADO-Assessment-*.json').Count | Should -Be 1
+  }
+
+  It 'does not write the PAT into the report or the JSON' {
+    Get-ChildItem -Path $script:clientFolder | ForEach-Object {
+      Get-Content -Path $_.FullName -Raw | Should -Not -Match 'client-pat'
+    }
+  }
+
+  It 'forgets the PAT after the run' {
+    $script:AdoPat | Should -BeNullOrEmpty
   }
 }

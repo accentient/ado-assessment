@@ -26,6 +26,8 @@ public domain under the Unlicense. See [License and authorship](#license-and-aut
 
 - Assesses **every project in the organization**, a list of named projects, or the projects in a
   CSV file.
+- Keeps each client's organization, PAT, and scope in its own **client file**, in a gitignored
+  `clients/` folder, so switching clients means running a different file.
 - **Expands nested groups** to count distinct people, service principals, and service accounts, so
   "114 people" means 114 identities, not 114 group memberships.
 - Resolves each person's **roles** (Project Admin, Contributor, Reader), **teams**, other group
@@ -74,7 +76,7 @@ Any process works: Basic, Agile, Scrum, CMMI, and inherited processes built on t
 are read from each project's process rather than assumed.
 
 The script runs on **Windows**, in Windows PowerShell 5.1 or PowerShell 7. PowerShell 7 is faster.
-Windows is required because the PAT is read from Windows Credential Manager.
+It is built and tested on Windows only, and can read the PAT from Windows Credential Manager.
 
 ## Getting started
 
@@ -130,11 +132,72 @@ A PAT can never do more than the account that created it.
 When a request is refused, the warning in the console and in the report includes the server's own
 message, so you can tell a scope problem from a license problem.
 
-### Store the PAT
+### Run it for a client
 
-The PAT is never stored in the repository. It lives in Windows Credential Manager as a generic
-credential, and the script reads it at run time, so you are not prompted on each run. Use one entry
-per organization, for example `contoso-assessment-PAT`.
+Each client gets its own folder in `clients/`, holding its settings file and its reports. The
+folder is gitignored, so the PAT, the client's details, and the reports never leave your machine.
+
+1. Copy [`src/ClientTemplate.ps1`](src/ClientTemplate.ps1) to `clients/<client>/<client>.ps1`, for
+   example `clients/contoso/contoso.ps1`. Never fill in the template itself: it is committed.
+
+2. Fill in the settings at the top of the copy:
+
+   ```powershell
+   $Organization = 'contoso'        # or 'https://dev.azure.com/contoso/'
+   $Pat = '<the PAT>'
+   $Projects = @()                  # empty: every project in the organization
+   # $Projects = @('Project A')     # or just these
+   ```
+
+   `https://contoso.visualstudio.com/` URLs work too.
+
+3. Optionally set `$TestConnectionOnly = $true` and run the file once to confirm the token works and
+   see which projects it can reach. Set it back to `$false` afterwards.
+
+4. Run it:
+
+   ```powershell
+   .\clients\contoso\contoso.ps1
+   ```
+
+Pressing F5 in VS Code runs the file the same way. Reports go to `clients/<client>/reports/`. The results stay in `$Assessment` after the run so you can explore them in the
+terminal, for example `$Assessment[0].Security.Teams`. The client file removes `$Pat` from the
+terminal session when it finishes.
+
+A PAT in a client file is stored in plain text on your disk. That is the trade for convenience:
+anyone who can read your user profile can read it, as with any other file there. If you would rather
+not, leave `$Pat` empty and set `$CredentialName` to a Windows Credential Manager entry instead (see
+[Store the PAT in Credential Manager](#store-the-pat-in-credential-manager)). Either way, give each
+PAT a short expiry and revoke it when the engagement ends.
+
+The client file calls `src/AssessADO.ps1` with parameters, which you can also do directly:
+
+```powershell
+.\src\AssessADO.ps1 -Organization contoso -Pat $pat -All
+.\src\AssessADO.ps1 -Organization contoso -CredentialName contoso-assessment-PAT -Projects 'Project A', 'Project B'
+.\src\AssessADO.ps1 -Organization contoso -Pat $pat -CsvPath .\projects.csv -ReportFolder .\clients\contoso\reports
+.\src\AssessADO.ps1 -Organization contoso -Pat $pat -TestConnection
+```
+
+The CSV can be a plain list, one project name per line. A header row named `Project`, `Name`, or
+`ProjectName` is skipped, as are blank lines and lines starting with `#`. Names on one line separated
+by commas also work. `projects.csv` in the repository root is gitignored.
+
+### Run it from Main
+
+Run `src/AssessADO.ps1` with no parameters and `Main`, at the top of
+[`src/AssessADO.ps1`](src/AssessADO.ps1), is the control panel instead: set `$script:AdoOrgUrl` and
+`$script:AdoCredentialName`, pick one of the `AssessProjects` lines (`-All`, `-Projects`, or
+`-CsvPath`, with an optional `-OutputPath <file.md>`), and run the script. The PAT is read from
+Windows Credential Manager. Keep real values out of any commit: `Main` must keep its `YOUR-ORG`
+placeholders.
+
+### Store the PAT in Credential Manager
+
+Optional: use this instead of putting the PAT in a client file. The token lives in Windows
+Credential Manager as a generic credential and the script reads it at run time. Use one entry per
+organization, for example `contoso-assessment-PAT`, and set `$CredentialName` in the client file (or
+`$script:AdoCredentialName` in `Main`) to its name.
 
 The easiest way is to let the script prompt for it. In `Main`, set `$script:AdoCredentialName`,
 uncomment `Save-AdoPat`, and run the script once. The token is read as a secure string and is never
@@ -148,54 +211,14 @@ To add it by hand instead:
 3. Set **Internet or network address** to the credential name, **User name** to `pat`, and
    **Password** to the PAT. The user name is only a label.
 
-The address must match `$script:AdoCredentialName` exactly, including case. You can also use
+The address must match the credential name exactly, including case. You can also use
 `cmdkey /generic:contoso-assessment-PAT /user:pat /pass:<PAT>`, but that leaves the token in your
 shell history.
 
-### Configure and run
-
-The script takes no parameters. `Main`, at the top of
-[`src/AssessProjects.ps1`](src/AssessProjects.ps1), is the control panel: edit it, then run the
-script.
-
-1. Set the organization URL and credential name:
-
-   ```powershell
-   $script:AdoOrgUrl = "https://dev.azure.com/contoso/"
-   $script:AdoCredentialName = "contoso-assessment-PAT"
-   ```
-
-   `https://contoso.visualstudio.com/` URLs work too.
-
-2. Optionally uncomment `Test-AdoConnection` and run the script to confirm the token works and see
-   which projects it can reach.
-
-3. Choose which projects to assess:
-
-   ```powershell
-   $script:Assessment = AssessProjects -All                                  # every project
-   $script:Assessment = AssessProjects -Projects 'Project A', 'Project B'    # just these
-   $script:Assessment = AssessProjects -CsvPath (Join-Path (Split-Path $PSScriptRoot -Parent) "projects.csv")
-   ```
-
-   Add `-OutputPath <file.md>` to any of them to choose where the report goes.
-
-4. Run it:
-
-   ```powershell
-   .\src\AssessProjects.ps1
-   ```
-
-Pressing F5 in VS Code runs the file the same way. The results stay in `$Assessment` after the run
-so you can explore them in the terminal, for example `$Assessment[0].Security.Teams`.
-
-The CSV can be a plain list, one project name per line. A header row named `Project`, `Name`, or
-`ProjectName` is skipped, as are blank lines and lines starting with `#`. Names on one line separated
-by commas also work. `projects.csv` in the repository root is gitignored.
-
 ### Output
 
-Each run writes to `reports/` in the repository root:
+A client file writes to `clients/<client>/reports/`. Run without one, the script writes to
+`reports/` in the repository root. Both are gitignored.
 
 | File                                    | Holds                                          |
 | --------------------------------------- | ---------------------------------------------- |
@@ -204,19 +227,15 @@ Each run writes to `reports/` in the repository root:
 
 Progress and warnings are written to the console. There is no separate log file.
 
-See **[docs/example-report.md](docs/example-report.md)** for a complete report from a real
-four-project organization, anonymized: every person, email, team, repository, and pipeline name
-is fictional, and the counts are real.
-
 ## Handle the output with care
 
 The report lists **names, email addresses, group memberships, access levels, and last access
 dates** for everyone in the organization. Treat it as you would any other personnel data:
 
-- `reports/` is gitignored. Keep it that way.
+- `reports/` and `clients/` are gitignored. Keep them that way: client files hold PATs.
 - Share reports only with people entitled to see who has access to what.
-- Scrub before attaching a report to a GitHub issue. [CONTRIBUTING.md](CONTRIBUTING.md) says what
-  to send instead.
+- Scrub before attaching a report to a GitHub issue. The [Contributing](#contributing) section
+  says what to send instead.
 
 ## How read-only is enforced
 
@@ -232,7 +251,7 @@ dates** for everyone in the organization. Treat it as you would any other person
 You can confirm the first point yourself:
 
 ```powershell
-Select-String -Path .\src\AssessProjects.ps1 -Pattern 'Invoke-RestMethod|Invoke-WebRequest'
+Select-String -Path .\src\AssessADO.ps1 -Pattern 'Invoke-RestMethod|Invoke-WebRequest'
 ```
 
 It finds two calls, both inside `Invoke-AdoGet` and both passing `-Method Get` (the second is a
@@ -253,8 +272,9 @@ or Windows Credential Manager. Tests like this are called **hermetic**. It has t
   `Invoke-AdoGet` makes web requests, that every one passes `-Method Get` with no body, and that
   `Main` ships with placeholder settings. At run time, every request the HTTP layer sends is
   checked to be a GET.
-- **Unit tests** for paging, error handling, nested group expansion, and the report formatting
-  helpers, with the web request replaced by a mock.
+- **Unit tests** for paging, error handling, nested group expansion, running with parameters,
+  the client file template, and the report formatting helpers, with the web request replaced by a
+  mock.
 - **End-to-end tests** that run a full assessment against a small fake organization
   ([`tests/FakeAdo.ps1`](tests/FakeAdo.ps1)). It has one healthy project and one the token can only
   partly read, and the tests check the report and the JSON that come out.
@@ -293,16 +313,49 @@ Azure DevOps assessment, migration, or Professional Scrum adoption, get in touch
 
 Bug reports and pull requests are welcome through
 [GitHub Issues](https://github.com/accentient/ado-assessment/issues). When reporting a problem,
-please include the Warnings section of the report and the console output around the failure.
-**Never send a token, and never send an unscrubbed report.**
+include your PowerShell version (`$PSVersionTable.PSVersion`), the Warnings section of the report,
+and the console output around the failure. **Never send a token, and never send an unscrubbed
+report.** Reports and console output contain names, email addresses, group memberships, and access
+levels. Replace them with placeholders before posting anything. If you are planning something
+larger than a small fix, open an issue first so we can agree on the approach.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the ground rules for changes. Everyone taking part is
-expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+Ground rules for changes:
+
+- **Read only, always.** Every REST call goes through `Invoke-AdoGet`, which hard codes
+  `-Method Get`. Do not add another code path to Azure DevOps, and do not add write scopes to the
+  documented token scopes. Pull requests that could modify an organization will not be merged.
+- **Degrade gracefully.** If an area cannot be read, report it as `n/a`, add a warning, and let the
+  rest of the assessment continue. `Invoke-Collector` does this for you.
+- **Keep the tests hermetic.** Mock at the HTTP boundary, add a route to `tests/FakeAdo.ps1` for
+  any new endpoint, and use synthetic data only (`contoso`, `@contoso.example`). Changes must work
+  in both PowerShell 7 and Windows PowerShell 5.1.
+- **Markdown and JSON stay in step.** Anything new in the report also belongs in the JSON output.
+- **No secrets or personal data in the repo.** Not in code, docs, screenshots, or commit messages.
+  `Main` and `src/ClientTemplate.ps1` must keep their `YOUR-ORG` placeholders and empty PAT, and
+  `clients/` must stay gitignored. Tests check all three.
+- **Document what users will see.** Update this README in the same pull request, including the
+  token scopes table if you call a new API.
+
+Keep each pull request focused on one change, add or update tests for the behavior you changed,
+and fill in the pull request template, including how you verified the change and which parts an AI
+wrote. See [License and authorship](#license-and-authorship).
 
 ## Security
 
-Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md), not through
-public issues.
+Please report vulnerabilities privately, not through public issues, discussions, or pull requests.
+Use [GitHub private vulnerability reporting](https://github.com/accentient/ado-assessment/security/advisories/new)
+(preferred) or email <richard@accentient.com>. Include a description of the issue and its impact,
+steps to reproduce, and the affected file or function if known. Do not include a real token or an
+unscrubbed report. Only the latest version on `main` receives security fixes.
+
+Because this tool handles a privileged token and produces personnel data, the following are
+treated as security issues:
+
+- Any code path that could **modify** an Azure DevOps organization.
+- The tool writing a token to a report, console output, or any other file. (A PAT you put in your
+  own client file is your choice, as long as the file stays in the gitignored `clients/` folder.)
+- Report content being written outside `reports/` by default, or anywhere it could be committed.
+- Anything that sends organization data to a destination other than the organization itself.
 
 ## Related
 
@@ -319,10 +372,10 @@ The Unlicense instead dedicates the code to the public domain, waiving whatever 
 and keeps the "as is, no warranty" disclaimer. Leaving the repository unlicensed would be worse: it
 would default to all rights reserved with no warranty disclaimer at all.
 
-**Generated by AI:** every file in this repository, including `src/AssessProjects.ps1`, the tests in
-`tests/`, the GitHub workflow and templates, and the documentation (this README, CONTRIBUTING,
-SECURITY, CODE_OF_CONDUCT, CHANGELOG, and the example report). The AI worked from the maintainer's
-prompts, and the maintainer reviewed and tested the result.
+**Generated by AI:** every file in this repository, including `src/AssessADO.ps1`,
+`src/ClientTemplate.ps1`, the tests in `tests/`, the GitHub workflow and templates, and the
+documentation (this README and the CHANGELOG). The AI worked from the maintainer's prompts, and the
+maintainer reviewed and tested the result.
 
 **Written by hand:** nothing at present.
 

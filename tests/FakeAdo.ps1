@@ -1,5 +1,5 @@
 ##################################################################################################
-# Shared test fixture. Dot-source it AFTER AssessProjects.ps1, so its guards replace the real
+# Shared test fixture. Dot-source it AFTER AssessADO.ps1, so its guards replace the real
 # commands.
 #
 # 1. A hermetic guard: Invoke-WebRequest, Invoke-RestMethod, and every credential function are

@@ -18,9 +18,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Test-AdoConnection` helpers.
 - Hermetic Pester test suite, including an end-to-end run against a fake organization. It runs in
   GitHub Actions on PowerShell 7 and Windows PowerShell 5.1.
+- Client files: copy `src/ClientTemplate.ps1` to `clients/<client>/<client>.ps1` to keep each
+  client's organization, PAT, and scope (every project, or a list) in one file. Reports from a
+  client file go to `clients/<client>/reports/`. The `clients/` folder is gitignored.
+- `src/AssessADO.ps1` accepts parameters (`-Organization`, `-Pat`, `-CredentialName`, `-All`,
+  `-Projects`, `-CsvPath`, `-ReportFolder`, `-TestConnection`). Run with none, it still uses `Main`.
+- The organization can be given as a bare name as well as a URL.
 
 ### Changed
 
+- Renamed `src/AssessProjects.ps1` to `src/AssessADO.ps1`.
+- Folded `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, and `SECURITY.md` into the README.
 - Relicensed from MIT to the Unlicense, and marked the code as AI-generated with no copyright
   claimed.
 

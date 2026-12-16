@@ -1,5 +1,5 @@
 ##################################################################################################
-# Unit tests for AssessProjects.ps1.
+# Unit tests for AssessADO.ps1.
 #
 # The most important thing under test is that the script is read-only. That is asserted twice:
 # against the source, by walking its syntax tree, and at run time, by checking the verb of every
@@ -11,10 +11,10 @@
 ##################################################################################################
 
 BeforeAll {
-  $script:scriptPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'src/AssessProjects.ps1'
+  $script:scriptPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'src/AssessADO.ps1'
 
   # Load the functions without running Main.
-  $global:AssessProjectsLoadFunctionsOnly = $true
+  $global:AssessAdoLoadFunctionsOnly = $true
   . $script:scriptPath
   . (Join-Path $PSScriptRoot 'FakeAdo.ps1')
 
@@ -31,7 +31,7 @@ BeforeAll {
 
 AfterAll {
   # Leave the session as we found it, or the next F5 on the script would skip Main.
-  Remove-Variable -Name AssessProjectsLoadFunctionsOnly -Scope Global -ErrorAction SilentlyContinue
+  Remove-Variable -Name AssessAdoLoadFunctionsOnly -Scope Global -ErrorAction SilentlyContinue
 }
 
 Describe 'Read-only guarantee, in the source' {
@@ -227,17 +227,20 @@ Describe 'Organization settings' {
     @{ Url = 'https://dev.azure.com/contoso/';        Org = 'contoso' }
     @{ Url = 'https://dev.azure.com/contoso';         Org = 'contoso' }
     @{ Url = ' https://contoso.visualstudio.com/ ';   Org = 'contoso' }
+    @{ Url = 'contoso';                               Org = 'contoso' }
+    @{ Url = ' contoso-labs ';                        Org = 'contoso-labs' }
   ) {
     $script:AdoOrgUrl = $Url
     Get-AdoOrgName | Should -Be $Org
   }
 
-  It 'tells you to set the URL when it is <Case>' -ForEach @(
-    @{ Case = 'the placeholder'; Url = 'https://dev.azure.com/YOUR-ORG/' }
-    @{ Case = 'empty';           Url = '' }
+  It 'tells you to set the organization when it is <Case>' -ForEach @(
+    @{ Case = 'the placeholder URL';  Url = 'https://dev.azure.com/YOUR-ORG/' }
+    @{ Case = 'the placeholder name'; Url = 'YOUR-ORG' }
+    @{ Case = 'empty';                Url = '' }
   ) {
     $script:AdoOrgUrl = $Url
-    { Get-AdoOrgName } | Should -Throw '*Set $script:AdoOrgUrl*'
+    { Get-AdoOrgName } | Should -Throw '*No organization set*'
   }
 
   It 'rejects a URL that is not Azure DevOps Services' {
@@ -247,7 +250,92 @@ Describe 'Organization settings' {
 
   It 'tells you to set the credential name when it is empty' {
     $script:AdoCredentialName = ''
-    { Get-AdoCredentialName } | Should -Throw '*Set $script:AdoCredentialName*'
+    { Get-AdoCredentialName } | Should -Throw '*No PAT or credential name set*'
+  }
+
+  It 'uses a PAT passed in, and never reads Credential Manager for it' {
+    # Get-AdoPat is the hermetic guard from FakeAdo.ps1 here, so reading it would throw.
+    $script:AdoOrgUrl = 'contoso'
+    $script:AdoPat = 'client-pat'
+    try {
+      Connect-Ado
+    } finally {
+      $script:AdoPat = $null
+    }
+    $expected = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(':client-pat'))
+    $script:AdoHeaders.Authorization | Should -Be $expected
+    $script:CoreBase | Should -Be 'https://dev.azure.com/contoso/'
+  }
+}
+
+Describe 'Running with parameters' {
+
+  It 'refuses <Case>' -ForEach @(
+    @{ Case = 'no organization';         Splat = @{ Pat = 'p'; All = $true };                                     Message = '*No organization set*' }
+    @{ Case = 'the placeholder';         Splat = @{ Organization = 'YOUR-ORG'; Pat = 'p'; All = $true };          Message = '*No organization set*' }
+    @{ Case = 'no PAT or credential';    Splat = @{ Organization = 'contoso'; All = $true };                      Message = '*No PAT set*' }
+    @{ Case = 'no scope';                Splat = @{ Organization = 'contoso'; Pat = 'p' };                        Message = '*exactly one of*' }
+    @{ Case = 'two scopes';              Splat = @{ Organization = 'contoso'; Pat = 'p'; All = $true; Projects = 'A' }; Message = '*exactly one of*' }
+  ) {
+    Mock AssessProjects { }
+    { Invoke-AdoAssessment @Splat } | Should -Throw $Message
+    Should -Invoke AssessProjects -Times 0 -Exactly
+  }
+
+  It 'passes the scope on and forgets the PAT afterwards' -ForEach @(
+    @{ Splat = @{ All = $true };              Filter = { $All } }
+    @{ Splat = @{ Projects = 'A', 'B' };      Filter = { ($Projects -join ',') -eq 'A,B' } }
+    @{ Splat = @{ CsvPath = 'projects.csv' }; Filter = { $CsvPath -eq 'projects.csv' } }
+  ) {
+    Mock AssessProjects { $script:PatDuringRun = $script:AdoPat }
+    Invoke-AdoAssessment -Organization 'contoso' -Pat ' client-pat ' -ReportFolder 'C:\out' @Splat
+    Should -Invoke AssessProjects -Times 1 -Exactly -ParameterFilter $Filter
+    $script:PatDuringRun | Should -Be 'client-pat'
+    $script:AdoPat | Should -BeNullOrEmpty
+    $script:AdoOrgUrl | Should -Be 'contoso'
+    $script:ReportFolder | Should -Be 'C:\out'
+  }
+
+  It 'only tests the connection when asked to' {
+    Mock AssessProjects { }
+    Mock Test-AdoConnection { }
+    Invoke-AdoAssessment -Organization 'contoso' -CredentialName 'contoso-assessment-PAT' -TestConnection
+    Should -Invoke Test-AdoConnection -Times 1 -Exactly
+    Should -Invoke AssessProjects -Times 0 -Exactly
+    $script:AdoCredentialName | Should -Be 'contoso-assessment-PAT'
+  }
+}
+
+Describe 'Client files' {
+
+  BeforeAll {
+    $script:repoRoot = Split-Path $PSScriptRoot -Parent
+    $script:templatePath = Join-Path $script:repoRoot 'src/ClientTemplate.ps1'
+    $script:template = Get-Content -Path $script:templatePath -Raw
+  }
+
+  It 'keeps the clients folder out of git' {
+    $ignore = @(Get-Content -Path (Join-Path $script:repoRoot '.gitignore'))
+    $ignore | Should -Contain 'clients/'
+    @($ignore | Where-Object { $_ -like '!clients*' }) | Should -BeNullOrEmpty
+  }
+
+  It 'ships the template with placeholders, not a real organization or PAT' {
+    $script:template | Should -Match "(?m)^\`$Organization = 'YOUR-ORG'\r?$"
+    $script:template | Should -Match "(?m)^\`$Pat = ''\r?$"
+    $script:template | Should -Match "(?m)^\`$CredentialName = ''\r?$"
+  }
+
+  It 'parses, and runs AssessADO.ps1 with parameters it accepts' {
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:templatePath, [ref]$null, [ref]$errors)
+    $errors | Should -BeNullOrEmpty
+    $script:template | Should -Match "src\\AssessADO\.ps1"
+    $accepted = @($script:ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+    $keys = [regex]::Matches($script:template, '(?m)^\s+(\w+)\s+= ') | ForEach-Object { $_.Groups[1].Value }
+    $keys += [regex]::Matches($script:template, '\$arguments\.(\w+)') | ForEach-Object { $_.Groups[1].Value }
+    $keys | Should -Not -BeNullOrEmpty
+    foreach ($k in $keys) { $k | Should -BeIn $accepted }
   }
 }
 
