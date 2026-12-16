@@ -24,6 +24,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `src/AssessADO.ps1` accepts parameters (`-Organization`, `-Pat`, `-CredentialName`, `-All`,
   `-Projects`, `-CsvPath`, `-ReportFolder`, `-TestConnection`). Run with none, it still uses `Main`.
 - The organization can be given as a bare name as well as a URL.
+- A printable Word report (`.docx`) next to the Markdown and JSON, built by Word from the Markdown
+  report: landscape, cover page, table of contents, a confidential header, and page X of Y. Needs
+  Word installed; skipped with a note otherwise.
 
 ### Changed
 

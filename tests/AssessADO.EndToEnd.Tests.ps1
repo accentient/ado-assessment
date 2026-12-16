@@ -27,6 +27,8 @@ BeforeAll {
     Mock Get-AdoPat { 'fake-pat' }
     Mock Invoke-WebRequest { Invoke-FakeAdo -Uri $Uri -Headers $Headers -Method $Method }
     Mock Write-Host { }
+    # Word is driven for real only in AssessADO.Word.Tests.ps1.
+    Mock Export-WordReport { $Path }
   }
 }
 
@@ -52,6 +54,16 @@ Describe 'A full assessment of a fake organization' {
       $end = $start + 1
       while ($end -lt $script:lines.Count -and $script:lines[$end] -notlike '## *') { $end++ }
       return $script:lines[$start..($end - 1)]
+    }
+  }
+
+  Context 'the Word report' {
+
+    It 'is built from the same Markdown as the .md report, next to it' {
+      $expected = [IO.Path]::ChangeExtension($script:reportPath, '.docx')
+      Should -Invoke Export-WordReport -Times 1 -Exactly -Scope Describe -ParameterFilter {
+        $Path -eq $expected -and $Markdown -eq $script:report -and $Organization -eq 'contoso'
+      }
     }
   }
 
@@ -276,6 +288,7 @@ Describe 'Running from a client file''s parameters' {
     Reset-FakeAdo
     Mock Invoke-WebRequest { Invoke-FakeAdo -Uri $Uri -Headers $Headers -Method $Method }
     Mock Write-Host { }
+    Mock Export-WordReport { $null }
     $script:clientFolder = Join-Path $TestDrive 'reports/contoso'
     $script:clientResults = Invoke-AdoAssessment -Organization 'contoso' -Pat 'client-pat' -Projects 'Portfolio' -ReportFolder $script:clientFolder
   }

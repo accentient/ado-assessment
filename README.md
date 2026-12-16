@@ -7,7 +7,8 @@
 
 A PowerShell tool that produces a high-level assessment of an [Azure DevOps](https://azure.microsoft.com/products/devops)
 organization: every project's process, teams, people, security groups, work items, repositories,
-pipelines, feeds, wikis, and more, in one Markdown report and one JSON file.
+pipelines, feeds, wikis, and more, in one Markdown report, a printable Word report, and one JSON
+file.
 
 It is built for the first week of an engagement, when you need to know what is actually in an
 organization before anyone starts changing it: ahead of a migration, a process redesign, a
@@ -39,6 +40,8 @@ public domain under the Unlicense. See [License and authorship](#license-and-aut
   result.
 - Writes **Markdown for people and JSON for tools**. The JSON holds everything the report shows, plus
   the descriptors and ids behind it.
+- Writes a **printable Word report** too, built from the Markdown so the two never differ:
+  landscape, with a cover page, table of contents, and page numbers.
 - Degrades gracefully: an area the token cannot read is reported as `n/a` with a warning, and the
   rest of the assessment continues.
 
@@ -85,6 +88,9 @@ It is built and tested on Windows only, and can read the PAT from Windows Creden
 - Windows, with [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell)
   (recommended) or Windows PowerShell 5.1
 - An Azure DevOps **PAT** with the read scopes below
+
+- Optionally, Microsoft Word, for the Word report. Without it the run still writes the Markdown and
+  JSON.
 
 No modules need to be installed.
 
@@ -223,7 +229,15 @@ A client file writes to `clients/<client>/reports/`. Run without one, the script
 | File                                    | Holds                                          |
 | --------------------------------------- | ---------------------------------------------- |
 | `ADO-Assessment-<yyyyMMdd-HHmm>.md`     | The report                                     |
+| `ADO-Assessment-<yyyyMMdd-HHmm>.docx`   | The same report, laid out for printing         |
 | `ADO-Assessment-<yyyyMMdd-HHmm>.json`   | Everything behind the report, machine-readable |
+
+The Word report is built by Word itself from the Markdown report, on your Normal template with Word's
+built-in styles: landscape pages, a cover page, a table of contents, each project starting on a new
+page, table header rows repeated across pages, and a header marking the report confidential. Word
+must be installed; if it is not, the `.docx` is skipped with a note and the rest of the run is
+unaffected. Close Word's copy of an earlier report before re-running within the same minute, or the
+new one cannot be saved over it.
 
 Progress and warnings are written to the console. There is no separate log file.
 
@@ -275,6 +289,8 @@ or Windows Credential Manager. Tests like this are called **hermetic**. It has t
 - **Unit tests** for paging, error handling, nested group expansion, running with parameters,
   the client file template, and the report formatting helpers, with the web request replaced by a
   mock.
+- **Word tests** that build a small Word report through the real Word and check its styles, page
+  layout, header, and footer. They run only where Word is installed, so GitHub Actions skips them.
 - **End-to-end tests** that run a full assessment against a small fake organization
   ([`tests/FakeAdo.ps1`](tests/FakeAdo.ps1)). It has one healthy project and one the token can only
   partly read, and the tests check the report and the JSON that come out.
