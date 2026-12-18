@@ -7,8 +7,7 @@
 
 A PowerShell tool that produces a high-level assessment of an [Azure DevOps](https://azure.microsoft.com/products/devops)
 organization: every project's process, teams, people, security groups, work items, repositories,
-pipelines, feeds, wikis, and more, in one Markdown report, a printable Word report, and one JSON
-file.
+pipelines, feeds, wikis, and more, in one printable Word report.
 
 It is built for the first week of an engagement, when you need to know what is actually in an
 organization before anyone starts changing it: ahead of a migration, a process redesign, a
@@ -35,13 +34,20 @@ public domain under the Unlicense. See [License and authorship](#license-and-aut
   memberships, **access level**, and **last access** date.
 - Counts work items **per type per project**, including custom types from inherited processes, and
   rolls them up into a cross-project matrix.
-- Reports repository size, branch count, last commit and author, and flags disabled and empty repos.
-- Separates **YAML and classic** pipelines, flags paused and disabled ones, and shows last run and
-  result.
-- Writes **Markdown for people and JSON for tools**. The JSON holds everything the report shows, plus
-  the descriptors and ids behind it.
-- Writes a **printable Word report** too, built from the Markdown so the two never differ:
-  landscape, with a cover page, table of contents, and page numbers.
+- Shows **when each service was last used**: the last Git push and TFVC check-in, work item
+  change, pipeline run, release deployment, test run, and package published.
+- Lists **Git and TFVC repositories** together, with size, branch count, and the last push or
+  check-in, and flags disabled and empty repos.
+- Describes **how the teams work**: backlog levels and how well parent links are used, how bugs
+  are tracked, customized board columns, sprint length and cadence, planning increments, and area
+  paths that teams share or that no team owns.
+- **Summarizes** build and release pipelines (YAML or classic, enabled or not, how recently run),
+  people (by kind, role, and access level), and test plans (suites, test cases, runs). Switches in
+  the client file list every pipeline, person, and team member as well.
+- Writes **a Word report**. With `-SaveJson` it also writes a JSON file for other tools, holding
+  everything the report shows plus the descriptors and ids behind it.
+- The **Word report is printable**: portrait pages, turned landscape only for a section with a
+  table too wide for portrait, with a cover page, table of contents, and page numbers.
 - Degrades gracefully: an area the token cannot read is reported as `n/a` with a warning, and the
   rest of the assessment continues.
 
@@ -50,20 +56,36 @@ public domain under the Unlicense. See [License and authorship](#license-and-aut
 | Area                  | Detail                                                                           |
 | --------------------- | -------------------------------------------------------------------------------- |
 | Project               | Process (and parent, for inherited processes), source control, visibility, state, description, last activity |
-| Teams                 | Members, team admins, default team, role mix                                     |
-| Security groups       | Distinct people, nested groups, groups that could not be expanded                |
-| People                | Email, kind, roles, teams, other groups, access level, last access               |
-| Work items            | Count per type, total, last change, area and iteration path counts               |
-| Git repositories      | Default branch, branches, size, last commit and author, disabled, empty          |
-| Build pipelines       | Folder, YAML or classic, status, repository, last run and result                 |
-| Release pipelines     | Classic release definitions                                                      |
-| Artifacts             | Feeds, package counts, protocols, upstream sources                               |
-| Other                 | Wikis, test plans, service connections, agent pools available                    |
+| Last activity         | Last Git push and TFVC check-in, work item change, pipeline run, deployment, test run, package published |
+| How the teams work    | Observations from the backlog levels, parent links, team settings, boards, sprints, and areas |
+| Area paths            | Every area path, the teams that own it, and its work items                       |
+| Iterations            | Counts, dates covered, finished, in progress, and not started, most common length, per-team copies; listed with `$ShowIterations` |
+| Teams                 | Team admins, role mix, area paths, bug tracking, sprints, board columns; a matrix of which team owns which area; members with `$ShowMembers` |
+| Security groups       | The project's own groups: distinct people, nested groups, groups that could not be expanded; groups someone added are marked * |
+| People                | Counts by kind, role, and access level; everyone listed with `$ShowPeople`       |
+| Work items            | Count per type, what each type is for, total, last change; counts per team and type at the end |
+| Repositories          | Git and TFVC: default branch, branches, size, last push or check-in, disabled, empty |
+| Build pipelines       | YAML or classic, enabled, paused, or disabled, how recently run, results; listed with `$ShowPipelines` |
+| Release pipelines     | Enabled or disabled, how recently released, last release and deployment; listed with `$ShowReleasePipelines` |
+| Test plans            | Plans, suites, test cases, runs, last run and its pass count                     |
+| Artifacts             | Project and organization feeds: package counts, protocols, last package published, upstream sources, retention |
+| Other                 | Wikis, service connections, agent pools available                                |
 
 The report opens with an organization summary table. Each project then gets its own section: the
-project details, an *At a glance* table of counts, then Teams, Security groups, People, Work item
-types, Git repositories, Build and Release pipelines, Artifact feeds, Service connections, and any
-Warnings. The report closes with a work item type matrix across all projects.
+project details, a *Last activity* table, an *At a glance* table of counts followed by *How the
+teams work*, then Area paths, Iterations, Teams, Security groups, People, Work item types,
+Repositories, Build and Release pipelines, Test plans, Artifacts, Service connections, and any
+Warnings. The report closes with a work item type matrix across all projects, and a table of work
+items by type for each team. Wide tables use a smaller font in the Word report.
+
+A team's work items are the ones in the area paths it owns, which is how Azure DevOps decides what
+shows on its backlogs and boards. Where teams share an area path, its work items count for each of
+them. In the Word report each of those sections starts on a new page and appears in the table
+of contents.
+
+Each service connection brings four internal groups of its own (Endpoint Administrators, Endpoint
+Readers, and two Team Foundation groups), which Azure DevOps lists alongside the project's groups.
+They are left out, as are team groups, which appear under Teams.
 
 Contributors and Readers are the members of the project's built-in groups of those names, after
 expanding nested groups. A person in both counts in both.
@@ -89,8 +111,7 @@ It is built and tested on Windows only, and can read the PAT from Windows Creden
   (recommended) or Windows PowerShell 5.1
 - An Azure DevOps **PAT** with the read scopes below
 
-- Optionally, Microsoft Word, for the Word report. Without it the run still writes the Markdown and
-  JSON.
+- Microsoft Word, for the Word report. Without it the run writes the same report as Markdown.
 
 No modules need to be installed.
 
@@ -102,16 +123,16 @@ tool needs write access, and a token with write scopes should not be used for it
 | Scope (Read)                  | Used for                                                                                   | If missing                                   |
 | ----------------------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------- |
 | Agent Pools                   | Agent queues available to the project                                                      | Agent pools omitted                          |
-| Analytics                     | Work item counts per type and last change date                                             | Counts show `n/a`; types still listed        |
+| Analytics                     | Work item counts per type, area, team, and parent; last change; test runs                  | Counts show `n/a`; types still listed        |
 | Build                         | Build pipeline definitions, YAML or classic, latest run                                    | Pipelines show `n/a`                         |
 | Code                          | Git repositories, default branch, size, branch count, last commit, TFVC detection          | Repos show `n/a`                             |
 | Graph                         | Security groups, nested group expansion, team rosters, display names and emails            | Teams and People sections show `n/a`         |
 | Member Entitlement Management | Access level (Basic, Stakeholder, Visual Studio) and last access date                      | Access level columns omitted from People     |
 | Packaging                     | Artifact feeds scoped to the project and their package counts                              | Feeds show `n/a`                             |
 | Project and Team              | Project list, description, process, visibility, teams, team members, area and iteration paths | Run cannot start                          |
-| Release                       | Classic release pipeline definitions                                                       | Releases show `n/a`                          |
+| Release                       | Classic release pipeline definitions, last release, last deployment                        | Releases show `n/a`                          |
 | Service Connections           | Service connection names and types                                                         | Service connections omitted                  |
-| Test Management               | Test plans                                                                                 | Test plans omitted                           |
+| Test Management               | Test plans, suites, and test case counts                                                   | Test plans omitted                           |
 | Wiki                          | Wikis                                                                                      | Wikis omitted                                |
 | Work Items                    | Work item types, process list (to show inherited process parents)                          | Work item types show `n/a`                   |
 
@@ -149,11 +170,16 @@ folder is gitignored, so the PAT, the client's details, and the reports never le
 2. Fill in the settings at the top of the copy:
 
    ```powershell
+   $ClientName = 'Contoso'          # on the cover and in every Word page header
    $Organization = 'contoso'        # or 'https://dev.azure.com/contoso/'
    $Pat = '<the PAT>'
    $Projects = @()                  # empty: every project in the organization
    # $Projects = @('Project A')     # or just these
    ```
+
+   The report summarizes team members, people, and pipelines. To list every one as well, set
+   `$ShowMembers`, `$ShowPeople`, `$ShowPipelines`, `$ShowReleasePipelines`, or `$ShowIterations`
+   to `$true`.
 
    `https://contoso.visualstudio.com/` URLs work too.
 
@@ -166,9 +192,10 @@ folder is gitignored, so the PAT, the client's details, and the reports never le
    .\clients\contoso\contoso.ps1
    ```
 
-Pressing F5 in VS Code runs the file the same way. Reports go to `clients/<client>/reports/`. The results stay in `$Assessment` after the run so you can explore them in the
-terminal, for example `$Assessment[0].Security.Teams`. The client file removes `$Pat` from the
-terminal session when it finishes.
+Pressing F5 in VS Code runs the file the same way. Reports go to `clients/<client>/reports/`. The
+results stay in `$Assessment` after the run so you can explore them in the terminal, for example
+`$Assessment[0].Security.Teams`. The client file removes `$Pat` from the terminal session when it
+finishes.
 
 A PAT in a client file is stored in plain text on your disk. That is the trade for convenience:
 anyone who can read your user profile can read it, as with any other file there. If you would rather
@@ -183,6 +210,7 @@ The client file calls `src/AssessADO.ps1` with parameters, which you can also do
 .\src\AssessADO.ps1 -Organization contoso -CredentialName contoso-assessment-PAT -Projects 'Project A', 'Project B'
 .\src\AssessADO.ps1 -Organization contoso -Pat $pat -CsvPath .\projects.csv -ReportFolder .\clients\contoso\reports
 .\src\AssessADO.ps1 -Organization contoso -Pat $pat -TestConnection
+.\src\AssessADO.ps1 -Organization contoso -Pat $pat -All -ClientName Contoso -ShowPipelines -ShowPeople
 ```
 
 The CSV can be a plain list, one project name per line. A header row named `Project`, `Name`, or
@@ -194,7 +222,7 @@ by commas also work. `projects.csv` in the repository root is gitignored.
 Run `src/AssessADO.ps1` with no parameters and `Main`, at the top of
 [`src/AssessADO.ps1`](src/AssessADO.ps1), is the control panel instead: set `$script:AdoOrgUrl` and
 `$script:AdoCredentialName`, pick one of the `AssessProjects` lines (`-All`, `-Projects`, or
-`-CsvPath`, with an optional `-OutputPath <file.md>`), and run the script. The PAT is read from
+`-CsvPath`, with an optional `-OutputPath`), and run the script. The PAT is read from
 Windows Credential Manager. Keep real values out of any commit: `Main` must keep its `YOUR-ORG`
 placeholders.
 
@@ -226,17 +254,17 @@ shell history.
 A client file writes to `clients/<client>/reports/`. Run without one, the script writes to
 `reports/` in the repository root. Both are gitignored.
 
-| File                                    | Holds                                          |
-| --------------------------------------- | ---------------------------------------------- |
-| `ADO-Assessment-<yyyyMMdd-HHmm>.md`     | The report                                     |
-| `ADO-Assessment-<yyyyMMdd-HHmm>.docx`   | The same report, laid out for printing         |
-| `ADO-Assessment-<yyyyMMdd-HHmm>.json`   | Everything behind the report, machine-readable |
+| File                                  | Holds                                                    |
+| ------------------------------------- | -------------------------------------------------------- |
+| `ADO-Assessment-<yyyyMMdd-HHmm>.docx` | The report, laid out for printing                        |
+| `ADO-Assessment-<yyyyMMdd-HHmm>.json` | With `-SaveJson` only: the data behind the report        |
 
-The Word report is built by Word itself from the Markdown report, on your Normal template with Word's
-built-in styles: landscape pages, a cover page, a table of contents, each project starting on a new
-page, table header rows repeated across pages, and a header marking the report confidential. Word
-must be installed; if it is not, the `.docx` is skipped with a note and the rest of the run is
-unaffected. Close Word's copy of an earlier report before re-running within the same minute, or the
+The Word report is built by Word itself, on your Normal template with Word's built-in styles:
+portrait pages, a cover page, a table of contents, each project and section starting on a new
+page, table header rows repeated across pages, and a header marking the report confidential. A
+section with a table of five or more columns too wide for portrait is printed landscape. The
+report is written as Markdown first; that `.md` file is kept only when Word is not installed (the
+`.docx` is then skipped with a note) or when `-OutputPath` names a `.md` file. Close Word's copy of an earlier report before re-running within the same minute, or the
 new one cannot be saved over it.
 
 Progress and warnings are written to the console. There is no separate log file.
@@ -311,8 +339,16 @@ request.
   Anything it cannot expand is listed under *Not expanded*, so treat that count as a floor.
 - Service principals Azure DevOps cannot resolve to a display name are shown by descriptor.
 - Branch counts are not available for disabled repositories.
-- TFVC repositories are detected but not assessed.
-- Package counts stop at 1,000 per feed.
+- For TFVC, only the latest check-in is read: no size or branch count.
+- With `$ShowIterations`, the Iterations section lists two levels below the project; deeper ones
+  are counted, not listed.
+- Team admins are read from each team's direct members; Azure DevOps does not mark admins who
+  are not members, or who are members through a group.
+- A board column counts as customized when its name matches none of the states it holds, or it is
+  split. A column added under the name of a state is not detected.
+- Package counts stop at 1,000 per feed. Azure DevOps does not report when a package was last
+  downloaded, so only publishing dates are shown. Organization feeds appear under every project.
+- Test case counts add up each suite's count, so a test case in three suites counts three times.
 - Analytics can lag live data by a few minutes.
 - Large organizations take a while: expanding every group and team costs one Graph call per group
   plus one per nested group, so a project with many teams can take a minute or two.
@@ -345,7 +381,8 @@ Ground rules for changes:
 - **Keep the tests hermetic.** Mock at the HTTP boundary, add a route to `tests/FakeAdo.ps1` for
   any new endpoint, and use synthetic data only (`contoso`, `@contoso.example`). Changes must work
   in both PowerShell 7 and Windows PowerShell 5.1.
-- **Markdown and JSON stay in step.** Anything new in the report also belongs in the JSON output.
+- **The report and JSON stay in step.** Anything new in the report also belongs in the JSON
+  output (`-SaveJson`).
 - **No secrets or personal data in the repo.** Not in code, docs, screenshots, or commit messages.
   `Main` and `src/ClientTemplate.ps1` must keep their `YOUR-ORG` placeholders and empty PAT, and
   `clients/` must stay gitignored. Tests check all three.

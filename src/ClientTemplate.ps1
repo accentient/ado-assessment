@@ -10,6 +10,9 @@
 # Run the copy with F5 in VS Code, or from the repository root: .\clients\contoso\contoso.ps1
 # Reports go to clients\<client>\reports\. The results stay in $Assessment after the run.
 
+# The client's name, for the report's cover and the Word report's page header.
+$ClientName = 'YOUR-CLIENT'
+
 # The organization: its name (contoso) or URL (https://dev.azure.com/contoso/).
 $Organization = 'YOUR-ORG'
 
@@ -25,6 +28,13 @@ $Projects = @()
 # Set to $true to only check that the PAT works and list the projects it can see.
 $TestConnectionOnly = $false
 
+# The report summarizes these; set to $true to list every one as well.
+$ShowMembers = $false            # each team's members
+$ShowPeople = $false             # every person, with roles, teams, and access level
+$ShowPipelines = $false          # every build pipeline
+$ShowReleasePipelines = $false   # every classic release pipeline
+$ShowIterations = $false         # every iteration, two levels below the project
+
 # --------------------------------------------------------------------------------------------
 # Nothing below needs changing.
 
@@ -35,6 +45,10 @@ $arguments = @{
   Pat            = $Pat
   CredentialName = $CredentialName
   ReportFolder   = Join-Path $PSScriptRoot 'reports'
+  ClientName     = $ClientName
+}
+foreach ($switch in 'ShowMembers', 'ShowPeople', 'ShowPipelines', 'ShowReleasePipelines', 'ShowIterations') {
+  if (Get-Variable -Name $switch -ValueOnly -ErrorAction SilentlyContinue) { $arguments[$switch] = $true }
 }
 if ($TestConnectionOnly) { $arguments.TestConnection = $true }
 elseif (@($Projects).Count -gt 0) { $arguments.Projects = $Projects }

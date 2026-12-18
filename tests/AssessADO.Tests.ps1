@@ -306,6 +306,63 @@ Describe 'Running with parameters' {
   }
 }
 
+Describe 'Measure-RecentDates' {
+
+  It 'counts dates in the last 30, 90, and 365 days, ignoring empty ones' {
+    $now = Get-Date
+    $m = Measure-RecentDates @($now.AddDays(-1), $now.AddDays(-45), $now.AddDays(-200), $now.AddDays(-800), $null, '')
+    $m.Last30 | Should -Be 1
+    $m.Last90 | Should -Be 2
+    $m.Last365 | Should -Be 3
+  }
+}
+
+Describe 'Report wording helpers' {
+
+  It 'picks a or an by sound' {
+    Add-Article 'Epic' | Should -Be 'an Epic'
+    Add-Article 'Feature' | Should -Be 'a Feature'
+    Add-Article 'User Story' | Should -Be 'a User Story'
+    Add-Article 'Issue' | Should -Be 'an Issue'
+  }
+
+  It 'makes plurals of work item types' {
+    Get-Plural 'User Story' | Should -Be 'User Stories'
+    Get-Plural 'Bug' | Should -Be 'Bugs'
+    Get-Plural 'Access' | Should -Be 'Accesses'
+    Get-Plural 'Day' | Should -Be 'Days'
+  }
+
+  It 'gives iteration lengths in weeks when it can' {
+    Fmt-Length 14 | Should -Be '2 weeks'
+    Fmt-Length 7 | Should -Be '1 week'
+    Fmt-Length 13 | Should -Be '13 days'
+    Fmt-Length $null | Should -Be ''
+  }
+
+  It 'keeps the first sentence of a description, without markup' {
+    Get-FirstSentence 'Tracks <b>work</b>.   Second sentence.' | Should -Be 'Tracks work.'
+    Get-FirstSentence 'No full stop here' | Should -Be 'No full stop here'
+    Get-FirstSentence '' | Should -Be ''
+    (Get-FirstSentence ('x' * 300)).Length | Should -Be 223
+  }
+
+  It 'reads a UTC midnight date as that calendar day in any time zone' {
+    ConvertTo-DayString '2028-04-05T00:00:00Z' | Should -Be '2028-04-05'
+    ConvertTo-DayString ([datetime]::new(2028, 4, 5, 0, 0, 0, [DateTimeKind]::Utc)) | Should -Be '2028-04-05'
+    ConvertTo-DayString $null | Should -BeNullOrEmpty
+  }
+
+  It 'matches a team''s area values the way Azure DevOps does' {
+    $owned = @([pscustomobject]@{ Path = 'P\A'; IncludeChildren = $true }, [pscustomobject]@{ Path = 'P\B'; IncludeChildren = $false })
+    Test-AreaOwned 'P\A' $owned | Should -BeTrue
+    Test-AreaOwned 'P\A\X' $owned | Should -BeTrue
+    Test-AreaOwned 'P\B' $owned | Should -BeTrue
+    Test-AreaOwned 'P\B\Y' $owned | Should -BeFalse
+    Test-AreaOwned 'P\AB' $owned | Should -BeFalse
+  }
+}
+
 Describe 'Reading the Markdown report for Word' {
 
   BeforeAll {
@@ -397,6 +454,7 @@ Describe 'Client files' {
 
   It 'ships the template with placeholders, not a real organization or PAT' {
     $script:template | Should -Match "(?m)^\`$Organization = 'YOUR-ORG'\r?$"
+    $script:template | Should -Match "(?m)^\`$ClientName = 'YOUR-CLIENT'\r?$"
     $script:template | Should -Match "(?m)^\`$Pat = ''\r?$"
     $script:template | Should -Match "(?m)^\`$CredentialName = ''\r?$"
   }
@@ -409,7 +467,8 @@ Describe 'Client files' {
     $accepted = @($script:ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
     $keys = [regex]::Matches($script:template, '(?m)^\s+(\w+)\s+= ') | ForEach-Object { $_.Groups[1].Value }
     $keys += [regex]::Matches($script:template, '\$arguments\.(\w+)') | ForEach-Object { $_.Groups[1].Value }
-    $keys | Should -Not -BeNullOrEmpty
+    $keys += [regex]::Match($script:template, "foreach \(\`$switch in ([^)]+)\)").Groups[1].Value -split ',' | ForEach-Object { $_.Trim(" '") }
+    $keys | Should -Contain 'ShowIterations'
     foreach ($k in $keys) { $k | Should -BeIn $accepted }
   }
 }

@@ -61,7 +61,9 @@ function New-FakeResponse($Body, [hashtable]$Headers = @{}) {
 # -------------------------------------------------------------------------------- fake organization
 #
 # Two projects:
-#   Portfolio  healthy: nested and Entra groups, a team, custom process, repos, pipelines, feeds.
+#   Portfolio  healthy: nested and Entra groups, a service connection's internal group, a team
+#              with settings, a board, and sprints, custom process, repos, pipelines, releases,
+#              test plans and runs, feeds.
 #   Legacy     restricted: Analytics and Test Plans refuse the token, and TFVC content is present.
 
 $script:FakeUsers = @{
@@ -83,9 +85,14 @@ $script:FakeGroups = @{
   'vssgp.approvers' = @{ displayName = 'Release Approvers';      Members = @('aad.blake', 'vssgp.offshore') }
   'aadgp.devs'      = @{ displayName = 'Developers';             Members = @('aad.blake', 'aad.casey') }
   'vssgp.offshore'  = @{ displayName = 'Offshore Contractors';   Members = $null }
+  # A service connection's internal group: same project scope, different domain. Never reported.
+  'vssgp.ep1'       = @{ displayName = 'Endpoint Administrators'; Members = @('aad.avery'); Domain = 'vstfs:///Framework/Generic/ep1' }
 }
 
 $script:FakeDescriptors = @{ p1 = 'scp.p1'; p2 = 'scp.p2'; t1 = 'vssgp.team' }
+
+# Sprint dates follow today, so one sprint is always in progress.
+function Get-FakeDay([int]$Offset) { (Get-Date).Date.AddDays($Offset).ToString('yyyy-MM-ddT00:00:00Z') }
 
 $script:FakeProjects = @{
   p1 = @{
@@ -95,7 +102,7 @@ $script:FakeProjects = @{
       capabilities = @{ processTemplate = @{ templateName = 'Contoso Scrum'; templateTypeId = 'proc-custom' }; versioncontrol = @{ sourceControlType = 'Git' } }
     }
     ScopedUsers  = @('aad.avery', 'aad.blake', 'aad.dana')
-    ScopedGroups = @('vssgp.admins', 'vssgp.contrib', 'vssgp.readers', 'vssgp.valid', 'vssgp.team', 'vssgp.approvers')
+    ScopedGroups = @('vssgp.admins', 'vssgp.contrib', 'vssgp.readers', 'vssgp.valid', 'vssgp.team', 'vssgp.approvers', 'vssgp.ep1')
     Teams        = @(@{ id = 't1'; name = 'Portfolio Team' })
     TeamMembers  = @{
       t1 = @(
@@ -104,10 +111,10 @@ $script:FakeProjects = @{
       )
     }
     WorkItemTypes = @(
-      @{ name = 'Epic';                 referenceName = 'Microsoft.VSTS.WorkItemTypes.Epic' },
-      @{ name = 'Product Backlog Item'; referenceName = 'Microsoft.VSTS.WorkItemTypes.ProductBacklogItem' },
-      @{ name = 'Bug';                  referenceName = 'Microsoft.VSTS.WorkItemTypes.Bug' },
-      @{ name = 'Task';                 referenceName = 'Microsoft.VSTS.WorkItemTypes.Task' },
+      @{ name = 'Epic';                 referenceName = 'Microsoft.VSTS.WorkItemTypes.Epic'; description = 'Epics group features. They span releases.' },
+      @{ name = 'Product Backlog Item'; referenceName = 'Microsoft.VSTS.WorkItemTypes.ProductBacklogItem'; description = 'Tracks an <b>item</b> of work on the backlog.' },
+      @{ name = 'Bug';                  referenceName = 'Microsoft.VSTS.WorkItemTypes.Bug'; description = 'Describes a divergence between required and actual behavior. More text.' },
+      @{ name = 'Task';                 referenceName = 'Microsoft.VSTS.WorkItemTypes.Task'; description = 'Tracks work that needs to be done.' },
       @{ name = 'Risk';                 referenceName = 'Contoso.Risk' },
       @{ name = 'Impediment';           referenceName = 'Microsoft.VSTS.WorkItemTypes.Impediment'; isDisabled = $true }
     )
@@ -119,11 +126,49 @@ $script:FakeProjects = @{
       @{ WorkItemType = 'Risk';                 Count = 2 }
     )
     LastChanged = '2026-09-10T12:00:00Z'
-    # 3 area paths (root + 2), 4 iteration paths (root + 1 + 2)
-    Nodes = @(
-      @{ structureType = 'area';      children = @(@{ name = 'A' }, @{ name = 'B' }) },
-      @{ structureType = 'iteration'; children = @(@{ name = 'R1'; children = @(@{ name = 'S1' }, @{ name = 'S2' }) }) }
+    # By area and type, and by type and parent type; the totals match WorkItemCounts.
+    WorkItemsByArea = @(
+      @{ Area = @{ AreaPath = 'Portfolio\A' }; WorkItemType = 'Product Backlog Item'; Count = 100 },
+      @{ Area = @{ AreaPath = 'Portfolio\A' }; WorkItemType = 'Task'; Count = 400 },
+      @{ Area = @{ AreaPath = 'Portfolio\A' }; WorkItemType = 'Bug'; Count = 20 },
+      @{ Area = @{ AreaPath = 'Portfolio\B' }; WorkItemType = 'Product Backlog Item'; Count = 20 },
+      @{ Area = @{ AreaPath = 'Portfolio\B' }; WorkItemType = 'Bug'; Count = 10 },
+      @{ Area = @{ AreaPath = 'Portfolio\B' }; WorkItemType = 'Risk'; Count = 2 }
     )
+    WorkItemsByParent = @(
+      @{ WorkItemType = 'Product Backlog Item'; Parent = @{ WorkItemType = 'Epic' }; Count = 60 },
+      @{ WorkItemType = 'Product Backlog Item'; Count = 60 },
+      @{ WorkItemType = 'Task'; Parent = @{ WorkItemType = 'Product Backlog Item' }; Count = 400 },
+      @{ WorkItemType = 'Bug'; Count = 30 },
+      @{ WorkItemType = 'Risk'; Count = 2 }
+    )
+    # 3 area paths (root + 2), 4 iteration paths (root + a 10-week release + two 2-week sprints)
+    Nodes = @(
+      @{ structureType = 'area'; name = 'Portfolio'; children = @(@{ name = 'A' }, @{ name = 'B' }) },
+      @{ structureType = 'iteration'; name = 'Portfolio'; children = @(
+          @{ name = 'R1'; attributes = @{ startDate = (Get-FakeDay -17); finishDate = (Get-FakeDay 52) }; children = @(
+              @{ name = 'S1'; attributes = @{ startDate = (Get-FakeDay -17); finishDate = (Get-FakeDay -4) } },
+              @{ name = 'S2'; attributes = @{ startDate = (Get-FakeDay -3); finishDate = (Get-FakeDay 10) } }) }) }
+    )
+    Backlogs = @(
+      @{ id = 'Microsoft.EpicCategory'; name = 'Epics'; rank = 3; type = 'portfolio'; workItemTypes = @(@{ name = 'Epic' }) },
+      @{ id = 'Microsoft.RequirementCategory'; name = 'Backlog items'; rank = 2; type = 'requirement'; workItemTypes = @(@{ name = 'Product Backlog Item' }, @{ name = 'Bug' }) },
+      @{ id = 'Microsoft.TaskCategory'; name = 'Tasks'; rank = 1; type = 'task'; workItemTypes = @(@{ name = 'Task' }) }
+    )
+    TeamSettings = @{
+      t1 = @{
+        Settings    = @{ bugsBehavior = 'asRequirements'; backlogVisibilities = @{ 'Microsoft.EpicCategory' = $true; 'Microsoft.RequirementCategory' = $true } }
+        FieldValues = @{ field = @{ referenceName = 'System.AreaPath' }; defaultValue = 'Portfolio\A'; values = @(@{ value = 'Portfolio\A'; includeChildren = $true }) }
+        Iterations  = @(
+          @{ path = 'Portfolio\R1\S1'; attributes = @{ startDate = (Get-FakeDay -17); finishDate = (Get-FakeDay -4); timeFrame = 'past' } },
+          @{ path = 'Portfolio\R1\S2'; attributes = @{ startDate = (Get-FakeDay -3); finishDate = (Get-FakeDay 10); timeFrame = 'current' } })
+        Boards      = @(@{ id = 'b1'; name = 'Backlog items' }, @{ id = 'b2'; name = 'Epics' })
+        Columns     = @(
+          @{ name = 'New'; columnType = 'incoming'; stateMappings = @{ 'Product Backlog Item' = 'New'; Bug = 'New' } },
+          @{ name = 'Code Review'; columnType = 'inProgress'; stateMappings = @{ 'Product Backlog Item' = 'Committed'; Bug = 'Committed' } },
+          @{ name = 'Done'; columnType = 'outgoing'; stateMappings = @{ 'Product Backlog Item' = 'Done'; Bug = 'Done' } })
+      }
+    }
     Repos = @(
       @{ id = 'r1'; name = 'web';        defaultBranch = 'refs/heads/main'; size = 5242880 },
       @{ id = 'r2'; name = 'empty-repo'; size = 0 },
@@ -135,9 +180,17 @@ $script:FakeProjects = @{
          latestCompletedBuild = @{ finishTime = '2026-09-14T12:00:00Z'; result = 'succeeded' } },
       @{ name = 'old-build'; path = '\legacy'; process = @{ type = 1 }; queueStatus = 'disabled'; repository = @{ name = 'web' } }
     )
-    Releases  = @(@{ name = 'Deploy web'; path = '\'; modifiedOn = '2025-01-01T12:00:00Z' })
+    Releases  = @(
+      @{ name = 'Deploy web'; path = '\'; modifiedOn = '2025-01-01T12:00:00Z'; isDisabled = $false
+         lastRelease = @{ name = 'Release-7'; createdOn = '2026-09-15T12:00:00Z' } },
+      @{ name = 'Deploy old'; path = '\legacy'; modifiedOn = '2020-01-01T12:00:00Z'; isDisabled = $true })
+    Deployments = @(@{ completedOn = '2026-09-15T13:00:00Z'; deploymentStatus = 'succeeded'
+                       releaseDefinition = @{ name = 'Deploy web' }; release = @{ name = 'Release-7' }; releaseEnvironment = @{ name = 'Production' } })
     Wikis     = @(@{ name = 'Portfolio.wiki'; type = 'projectWiki' })
-    TestPlans = @(@{ id = 1; name = 'Release 1' })
+    TestPlans = @(
+      @{ id = 1; name = 'Release 1'; state = 'Active';   startDate = '2026-08-01T12:00:00Z'; endDate = '2026-09-30T12:00:00Z'; updatedDate = '2026-09-02T12:00:00Z' },
+      @{ id = 2; name = 'Release 0'; state = 'Inactive'; startDate = '2026-01-01T12:00:00Z'; endDate = '2026-03-31T12:00:00Z'; updatedDate = '2026-04-01T12:00:00Z' })
+    TestRuns  = @{ Total = 40; Last90 = 6; Last = @{ Title = 'Nightly regression'; CompletedDate = '2026-09-14T06:00:00Z'; ResultCount = 12; ResultPassCount = 11 } }
     Endpoints = @(@{ name = 'azure-prod'; type = 'azurerm'; isShared = $false })
     Queues    = @(@{ name = 'Azure Pipelines'; pool = @{ isHosted = $true } })
   }
@@ -160,6 +213,7 @@ $script:FakeProjects = @{
     Tfvc      = @(@{ path = '$/Legacy'; isFolder = $true })
     Builds    = @()
     Releases  = @()
+    Deployments = @()
     Wikis     = @()
     TestPlans = 'TF400409: You do not have licensing rights to access this feature: Test Plans.'
     Endpoints = @()
@@ -170,6 +224,17 @@ $script:FakeProjects = @{
 $script:FakeCommits = @{
   r1 = @(@{ committer = @{ date = '2026-09-12T12:00:00Z' }; author = @{ name = 'Blake Chen' } })
   r2 = @()
+}
+$script:FakePushes = @{
+  r1 = @(@{ date = '2026-09-13T12:00:00Z'; pushedBy = @{ displayName = 'Blake Chen' } })
+  r2 = @()
+}
+$script:FakeChangesets = @{
+  p2 = @(@{ changesetId = 42; createdDate = '2026-08-01T12:00:00Z'; author = @{ displayName = 'Dana Evans' } })
+}
+$script:FakeSuites = @{
+  1 = @(@{ id = 10; testCaseCount = 0 }, @{ id = 11; testCaseCount = 7 }, @{ id = 12; testCaseCount = 5 })
+  2 = @(@{ id = 20; testCaseCount = 3 })
 }
 $script:FakeRefs = @{
   r1 = @(@{ name = 'refs/heads/main' }, @{ name = 'refs/heads/dev' })
@@ -182,8 +247,10 @@ function Get-FakeValue($Data) {
   return @{ value = @($Data | Where-Object { $null -ne $_ }) }
 }
 
-function Get-FakeGroupSubject([string]$Descriptor) {
-  return @{ descriptor = $Descriptor; displayName = $script:FakeGroups[$Descriptor].displayName }
+function Get-FakeGroupSubject([string]$Descriptor, [string]$ProjectId = 'p1') {
+  $g = $script:FakeGroups[$Descriptor]
+  $domain = if ($g.Domain) { $g.Domain } else { "vstfs:///Classification/TeamProject/$ProjectId" }
+  return @{ descriptor = $Descriptor; displayName = $g.displayName; domain = $domain }
 }
 
 $core  = '^https://dev\.azure\.com/contoso/'
@@ -214,7 +281,8 @@ $script:FakeRoutes = @(
   @{ P = "$($graph)users\?scopeDescriptor=scp\.(p\d)"; B = {
       Get-FakeValue @($script:FakeProjects[$Matches[1]].ScopedUsers | ForEach-Object { $script:FakeUsers[$_] }) } }
   @{ P = "$($graph)groups\?scopeDescriptor=scp\.(p\d)"; B = {
-      Get-FakeValue @($script:FakeProjects[$Matches[1]].ScopedGroups | ForEach-Object { Get-FakeGroupSubject $_ }) } }
+      $projectId = $Matches[1]
+      Get-FakeValue @($script:FakeProjects[$projectId].ScopedGroups | ForEach-Object { Get-FakeGroupSubject $_ $projectId }) } }
   @{ P = "$($graph)memberships/([^?]+)\?direction=down"; B = {
       $members = $script:FakeGroups[$Matches[1]].Members
       if ($null -eq $members) { throw (New-FakeHttpError 403 'Access denied to group membership.') }
@@ -226,32 +294,66 @@ $script:FakeRoutes = @(
       if (-not $script:FakeGroups.ContainsKey($Matches[1])) { throw (New-FakeHttpError 404 'Group not found.') }
       Get-FakeGroupSubject $Matches[1] } }
 
+  @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/WorkItems\?\$apply=groupby\(\(Area/AreaPath,'; B = {
+      $p = $script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }
+      Get-FakeValue $p.WorkItemsByArea } }
+  @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/WorkItems\?\$apply=groupby\(\(WorkItemType,Parent/'; B = {
+      $p = $script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }
+      Get-FakeValue $p.WorkItemsByParent } }
   @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/WorkItems\?\$apply='; B = {
       $p = $script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }
       Get-FakeValue $p.WorkItemCounts } }
   @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/WorkItems\?\$select=ChangedDate'; B = {
       $p = $script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }
-      Get-FakeValue @(@{ ChangedDate = $p.LastChanged }) } }
+      Get-FakeValue @(@{ ChangedDate = $p.LastChanged; WorkItemId = 1234; WorkItemType = 'Bug' }) } }
+  @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/TestRuns\?\$apply=filter'; B = {
+      $p = $script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }
+      Get-FakeValue @(@{ Count = $p.TestRuns.Last90 }) } }
+  @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/TestRuns\?\$apply=aggregate'; B = {
+      $p = $script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }
+      Get-FakeValue @(@{ Count = $p.TestRuns.Total }) } }
+  @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/TestRuns\?\$select='; B = {
+      $p = $script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }
+      Get-FakeValue @($p.TestRuns.Last) } }
 
   @{ P = "$core(p\d)/_apis/wit/workitemtypes\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].WorkItemTypes } }
   @{ P = "$core(p\d)/_apis/wit/classificationnodes\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].Nodes } }
+  @{ P = "$core(p\d)/_apis/wit/workitemtypecategories/Microsoft\.BugCategory\?"; B = { @{ referenceName = 'Microsoft.BugCategory'; workItemTypes = @(@{ name = 'Bug' }) } } }
+  @{ P = "$core(p\d)/(t\d)/_apis/work/backlogs\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].Backlogs } }
+  @{ P = "$core(p\d)/(t\d)/_apis/work/teamsettings\?"; B = { $script:FakeProjects[$Matches[1]].TeamSettings[$Matches[2]].Settings } }
+  @{ P = "$core(p\d)/(t\d)/_apis/work/teamsettings/teamfieldvalues\?"; B = { $script:FakeProjects[$Matches[1]].TeamSettings[$Matches[2]].FieldValues } }
+  @{ P = "$core(p\d)/(t\d)/_apis/work/teamsettings/iterations\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].TeamSettings[$Matches[2]].Iterations } }
+  @{ P = "$core(p\d)/(t\d)/_apis/work/boards\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].TeamSettings[$Matches[2]].Boards } }
+  @{ P = "$core(p\d)/(t\d)/_apis/work/boards/b1/columns\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].TeamSettings[$Matches[2]].Columns } }
   @{ P = "$core(p\d)/_apis/git/repositories\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].Repos } }
   @{ P = "$core(p\d)/_apis/git/repositories/(r\d)/commits\?"; B = { Get-FakeValue $script:FakeCommits[$Matches[2]] } }
   @{ P = "$core(p\d)/_apis/git/repositories/(r\d)/refs\?"; B = { Get-FakeValue $script:FakeRefs[$Matches[2]] } }
+  @{ P = "$core(p\d)/_apis/git/repositories/(r\d)/pushes\?"; B = { Get-FakeValue $script:FakePushes[$Matches[2]] } }
+  @{ P = "$core(p\d)/_apis/tfvc/changesets\?searchCriteria\.itemPath=%24%2F(\w+)&"; B = { Get-FakeValue $script:FakeChangesets[$Matches[1]] } }
   @{ P = "$core(p\d)/_apis/tfvc/items\?"; B = {
       $tfvc = $script:FakeProjects[$Matches[1]].Tfvc
       if ($null -eq $tfvc) { throw (New-FakeHttpError 404 'TF10158: The item $/ does not exist.') }
       Get-FakeValue $tfvc } }
   @{ P = "$core(p\d)/_apis/build/definitions\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].Builds } }
-  @{ P = '^https://vsrm\.dev\.azure\.com/contoso/(p\d)/_apis/release/definitions\?'; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].Releases } }
+  @{ P = '^https://vsrm\.dev\.azure\.com/contoso/(p\d)/_apis/release/definitions\?\$expand=lastRelease&'; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].Releases } }
+  @{ P = '^https://vsrm\.dev\.azure\.com/contoso/(p\d)/_apis/release/deployments\?\$top=1&queryOrder=descending&'; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].Deployments } }
   @{ P = '^https://feeds\.dev\.azure\.com/contoso/_apis/packaging/feeds\?'; B = {
       Get-FakeValue @(
-        @{ id = 'f1'; name = 'contoso-packages'; project = @{ id = 'p1' }; upstreamEnabled = $true },
+        @{ id = 'f1'; name = 'contoso-packages'; project = @{ id = 'p1' }; upstreamEnabled = $true; upstreamSources = @(@{ name = 'npmjs' }) },
         @{ id = 'f0'; name = 'org-feed'; upstreamEnabled = $false }) } }
   @{ P = '^https://feeds\.dev\.azure\.com/contoso/(p\d)/_apis/packaging/feeds/(f\d)/packages\?'; B = {
-      Get-FakeValue @(@{ protocolType = 'npm' }, @{ protocolType = 'NuGet' }, @{ protocolType = 'npm' }) } }
+      Get-FakeValue @(
+        @{ name = 'left-pad';   protocolType = 'npm';   versions = @(@{ version = '1.3.0'; publishDate = '2026-07-01T12:00:00Z' }) },
+        @{ name = 'Contoso.Core'; protocolType = 'NuGet'; versions = @(@{ version = '2.1.0'; publishDate = '2026-09-11T12:00:00Z' }) },
+        @{ name = 'contoso-ui'; protocolType = 'npm';   versions = @(@{ version = '0.9.0'; publishDate = '2026-05-01T12:00:00Z' }) }) } }
+  @{ P = '^https://feeds\.dev\.azure\.com/contoso/_apis/packaging/feeds/(f0)/packages\?'; B = {
+      Get-FakeValue @(@{ name = 'shared-lib'; protocolType = 'Maven'; versions = @(@{ version = '4.0.0'; publishDate = '2026-03-01T12:00:00Z' }) }) } }
+  @{ P = '^https://feeds\.dev\.azure\.com/contoso/_apis/packaging/feeds/(f0)/retentionpolicies\?'; B = { @{} } }
+  @{ P = '^https://feeds\.dev\.azure\.com/contoso/(p\d)/_apis/packaging/feeds/(f\d)/retentionpolicies\?'; B = {
+      @{ countLimit = 20; daysToKeepRecentlyDownloadedPackages = 30 } } }
   @{ P = "$core(p\d)/_apis/wiki/wikis\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].Wikis } }
-  @{ P = "$core(p\d)/_apis/testplan/plans\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].TestPlans } }
+  @{ P = "$core(p\d)/_apis/testplan/plans\?includePlanDetails=true&"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].TestPlans } }
+  @{ P = "$core(p\d)/_apis/test/Plans/(\d+)/suites\?"; B = { Get-FakeValue $script:FakeSuites[[int]$Matches[2]] } }
   @{ P = "$core(p\d)/_apis/serviceendpoint/endpoints\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].Endpoints } }
   @{ P = "$core(p\d)/_apis/distributedtask/queues\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].Queues } }
 )

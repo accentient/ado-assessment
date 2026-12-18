@@ -19,6 +19,11 @@ BeforeAll {
   . $script:scriptPath
   . (Join-Path $PSScriptRoot 'FakeAdo.ps1')
 
+  function Assert-Line($Lines, [string]$Pattern) {
+    # At least one line of the report matches the pattern.
+    @($Lines | Where-Object { $_ -match $Pattern }) | Should -Not -BeNullOrEmpty -Because "a line should match $Pattern"
+  }
+
   function Use-FakeOrganization {
     # Call from a BeforeAll: mocks live in the block that defines them.
     $script:AdoOrgUrl = 'https://dev.azure.com/contoso/'
@@ -42,9 +47,12 @@ Describe 'A full assessment of a fake organization' {
   BeforeAll {
     Use-FakeOrganization
     $script:reportPath = Join-Path $TestDrive 'ADO-Assessment-test.md'
-    $script:results = AssessProjects -All -OutputPath $script:reportPath
-    $script:report = Get-Content -Path $script:reportPath -Raw
-    $script:lines = @(Get-Content -Path $script:reportPath)
+    # Every list switched on here; 'Summarizing by default' covers the defaults.
+    $script:results = AssessProjects -All -OutputPath $script:reportPath -ClientName 'Contoso Ltd' `
+      -ShowMembers -ShowPeople -ShowPipelines -ShowReleasePipelines -ShowIterations -SaveJson
+    # The report is UTF-8 without a byte order mark; Windows PowerShell would read it as ANSI.
+    $script:report = Get-Content -Path $script:reportPath -Raw -Encoding UTF8
+    $script:lines = @(Get-Content -Path $script:reportPath -Encoding UTF8)
     $script:portfolio = $script:results | Where-Object Name -eq 'Portfolio'
     $script:legacy = $script:results | Where-Object Name -eq 'Legacy'
 
@@ -88,7 +96,7 @@ Describe 'A full assessment of a fake organization' {
 
   Context 'output files' {
 
-    It 'writes the Markdown report and the JSON next to it' {
+    It 'writes the Markdown report and, with -SaveJson, the JSON next to it' {
       $script:reportPath | Should -Exist
       [IO.Path]::ChangeExtension($script:reportPath, '.json') | Should -Exist
     }
@@ -110,11 +118,15 @@ Describe 'A full assessment of a fake organization' {
   Context 'the organization summary' {
 
     It 'summarizes the healthy project' {
-      $script:report | Should -Match '(?m)^\| Portfolio \| Contoso Scrum \(Scrum\) \| 1 \| 6 \| 1 \| 4 \| 2 \| 5 \| 552 \| 3 \| 2 \| 1 \| 1 \| 2026-09-14 \('
+      $script:report | Should -Match '(?m)^\| Portfolio \| Contoso Scrum \(Scrum\) \| 1 \| 6 \| 1 \| 4 \| 2 \| 5 \| 552 \| 3 \| 2 \| 2 \| 2 \| 2026-09-15 \('
     }
 
     It 'shows n/a where the token could not read' {
-      $script:report | Should -Match '(?m)^\| Legacy \| Agile \| 0 \| 0 \| 0 \| 0 \| 0 \| 2 \| n/a \| 0 \| 0 \| 0 \| 0 \|'
+      $script:report | Should -Match '(?m)^\| Legacy \| Agile \| 0 \| 0 \| 0 \| 0 \| 0 \| 2 \| n/a \| 1 \| 0 \| 0 \| 1 \|'
+    }
+
+    It 'names the client' {
+      $script:lines | Should -Contain '**Client:** Contoso Ltd  '
     }
   }
 
@@ -132,11 +144,31 @@ Describe 'A full assessment of a fake organization' {
       $team.Contributors | Should -Be 3
       $team.ProjectAdmins | Should -Be 1
       $team.IsDefault | Should -BeTrue
-      $script:lines | Should -Contain '| Portfolio Team (default) | 3 | 3 | 0 | 1 | Avery Park | Avery Park, Blake Chen, Casey Diaz [via groups: Developers] |'
+      $script:lines | Should -Contain '| Portfolio Team (default) | 3 | 3 | 0 | Avery Park | Avery Park, Blake Chen, Casey Diaz [via groups: Developers] |'
     }
 
     It 'lists a group it could not expand' {
-      $script:lines | Should -Contain '| Release Approvers | 1 | 1 | Offshore Contractors |'
+      $script:lines | Should -Contain '| Release Approvers * | 1 | 1 | Offshore Contractors |'
+    }
+
+    It 'leaves out service connections'' internal groups, and lists teams only under Teams' {
+      $script:portfolio.Security.OmittedServiceGroups | Should -Be 1
+      $script:portfolio.Security.Groups.Name | Should -Not -Contain 'Endpoint Administrators'
+      $section = Get-Section 'Portfolio'
+      $section | Should -Contain '### Security groups (5)'
+      $section | Should -Not -Contain '| Portfolio Team | 3 | 1 |  |'
+      $section | Should -Contain 'Groups marked * were added to the project; Azure DevOps does not create them. Team groups are listed under Teams. 1 internal groups that belong to service connections are not shown.'
+    }
+
+    It 'summarizes people by kind, role, and access level' {
+      $section = Get-Section 'Portfolio'
+      $section | Should -Contain '| User | 5 |'
+      $section | Should -Contain '| Service principal | 1 |'
+      $section | Should -Contain '| Contributors | 4 |'
+      $section | Should -Contain '| Project Valid Users | 6 |'
+      $section | Should -Contain '| Basic | 1 |'
+      $section | Should -Contain '| Stakeholder | 1 |'
+      $section | Should -Contain '| (no license found) | 4 |'
     }
 
     It 'resolves roles, teams, other groups, and access level for each person' {
@@ -175,6 +207,66 @@ Describe 'A full assessment of a fake organization' {
     }
   }
 
+  Context 'how the teams work' {
+
+    It 'describes the backlog, parent links, bugs, tasks, and the board' {
+      $section = Get-Section 'Portfolio'
+      $section | Should -Contain '**How the teams work**'
+      $section | Should -Contain '- **Backlog levels:** Epics (Epic), then Backlog items (Product Backlog Item), then Tasks (Task).'
+      $section | Should -Contain '- **Parent links:** 60 of 120 Product Backlog Items (50%) have an Epic as parent; all 400 Tasks have a Product Backlog Item as parent.'
+      $section | Should -Contain '- **Bugs:** the team tracks bugs on the backlog with Backlog items.'
+      $section | Should -Contain '- **Tasks:** every team has Tasks in its area paths.'
+      $section | Should -Contain '- **Boards:** every team has added or renamed columns on the Backlog items board (Code Review).'
+    }
+
+    It 'describes sprints, cadence, planning increments, and areas' {
+      $section = Get-Section 'Portfolio'
+      $section | Should -Contain '- **Sprints:** most are 2 weeks long (2 of the 2 iterations the teams use).'
+      Assert-Line $section '^- \*\*Cadence:\*\* 1 team has a sprint in progress \(\d{4}-\d\d-\d\d to \d{4}-\d\d-\d\d\)\.$'
+      $section | Should -Contain '- **Planning increments:** 1 iteration of about 10 weeks contains shorter ones, which suggests quarterly or PI planning.'
+      $section | Should -Contain '- **Areas:** teams own 1 of 3 area paths, directly or through a parent that includes its sub-areas. No area path is shared by two teams. 2 area paths belong to no team, holding 32 work items.'
+    }
+
+    It 'lists area paths with their teams and work items' {
+      $section = Get-Section 'Portfolio'
+      $section | Should -Contain '### Area paths (3)'
+      $section | Should -Contain '| Portfolio\A | Portfolio Team | 520 |'
+      $section | Should -Contain '| Portfolio\B |  | 32 |'
+    }
+
+    It 'lists iterations with their dates, length, and the teams using them' {
+      $section = Get-Section 'Portfolio'
+      $section | Should -Contain '### Iterations (3)'
+      $section | Should -Contain '| Iterations | 3 |'
+      $section | Should -Contain '| In progress | 1 |'
+      $section | Should -Contain '| Most common length | 2 weeks (2) |'
+      $section | Should -Contain '| Selected by at least one team | 3 |'
+      Assert-Line $section '^\| Portfolio\\R1 \| \d{4}-\d\d-\d\d \| \d{4}-\d\d-\d\d \| 10 weeks \| 2 \| 1 \|$'
+      Assert-Line $section '^\| Portfolio\\R1\\S2 \| \d{4}-\d\d-\d\d \| \d{4}-\d\d-\d\d \| 2 weeks \|  \| 1 \|$'
+    }
+
+    It 'shows how each team is set up and which areas it owns' {
+      $section = Get-Section 'Portfolio'
+      Assert-Line $section '^\| Portfolio Team \| 1 \| with requirements \| 2 \| \d{4}-\d\d-\d\d to \d{4}-\d\d-\d\d \| custom: Code Review \|$'
+      $section | Should -Contain '| Area path | Portfolio Team |'
+      $section | Should -Contain "| Portfolio\A | $([char]0x2713)+ |"
+    }
+
+    It 'explains what each work item type is for' {
+      $section = Get-Section 'Portfolio'
+      $section | Should -Contain '- **Product Backlog Item**: Tracks an item of work on the backlog.'
+      $section | Should -Contain '- **Bug**: Describes a divergence between required and actual behavior.'
+      $section | Should -Contain '- **Risk**: no description.'
+    }
+
+    It 'counts work items by team at the end' {
+      $script:lines | Should -Contain '## Work items by team'
+      $script:lines | Should -Contain '| Type | Portfolio Team | No team | Project |'
+      $script:lines | Should -Contain '| Product Backlog Item | 100 | 20 | **120** |'
+      $script:lines | Should -Contain '| **Total** | **520** | **32** | **552** |'
+    }
+  }
+
   Context 'code, pipelines, and packages' {
 
     It 'flags empty and disabled repositories and sums their size' {
@@ -195,11 +287,64 @@ Describe 'A full assessment of a fake organization' {
       $script:lines | Should -Contain '| Build pipelines | 2 | 1 YAML, 1 classic, 1 paused/disabled, last run 2026-09-14 |'
     }
 
-    It 'reports only the feeds that belong to the project' {
-      $script:portfolio.Feeds.Count | Should -Be 1
-      $script:portfolio.Feeds.Packages | Should -Be 3
-      $script:legacy.Feeds.Count | Should -Be 0
-      $script:lines | Should -Contain '| contoso-packages | 3 | npm, NuGet | enabled |'
+    It 'reports only the feeds that belong to the project, with the latest package published' {
+      $script:portfolio.Feeds.Count | Should -Be 2
+      $script:portfolio.Feeds.ProjectFeeds | Should -Be 1
+      $script:portfolio.Feeds.Packages | Should -Be 4
+      $script:legacy.Feeds.Count | Should -Be 1
+      Assert-Line ($script:lines) '^\| contoso-packages \| Project \| 3 \| npm, NuGet \| 2026-09-11 \(.*\), Contoso\.Core 2\.1\.0 \| npmjs \| 20 versions \|$'
+      Assert-Line (Get-Section 'Legacy') '^\| org-feed \| Organization \| 1 \| Maven \| 2026-03-01 \(.*\), shared-lib 4\.0\.0 \| off \|  \|$'
+      # The organization's feed is read once, not once per project.
+      @($script:FakeRequests | Where-Object { $_.Uri -like '*/_apis/packaging/feeds/f0/packages*' }).Count | Should -Be 1
+    }
+
+    It 'lists Git and TFVC repositories together, with the last push or check-in' {
+      $script:portfolio.Repos.LastPushRepo | Should -Be 'web'
+      Assert-Line ($script:lines) '^\| web \| Git \| main \| 2 \| 5 \| 2026-09-13 \(.*\) \| Blake Chen \|  \|$'
+      $script:legacy.Repos.TfvcCount | Should -Be 1
+      Assert-Line (Get-Section 'Legacy') '^\| \$/Legacy \| TFVC \|  \|  \|  \| 2026-08-01 \(.*\) \| Dana Evans \| changeset 42 \|$'
+      Assert-Line ($script:lines) '^Last push: web, 2026-09-13 \(.*\), by Blake Chen\.$'
+      Assert-Line (Get-Section 'Legacy') '^Last check-in: \$/Legacy, 2026-08-01 \(.*\), by Dana Evans\.$'
+      $script:lines | Should -Contain '| Repository | Type | Default branch | Branches | Size (MB) | Last push | By | Notes |'
+    }
+
+    It 'shows the last activity of each service' {
+      $section = Get-Section 'Portfolio'
+      Assert-Line ($section) '^\| Code: Git push \| 2026-09-13 \(.*\) \| to web by Blake Chen \|$'
+      Assert-Line ($section) '^\| Work items \| 2026-09-10 \(.*\) \| Bug 1234 \|$'
+      Assert-Line ($section) '^\| Build pipelines \| 2026-09-14 \(.*\) \| web-ci \(succeeded\) \|$'
+      Assert-Line ($section) '^\| Releases: deployment \| 2026-09-15 \(.*\) \| Deploy web, Release-7 to Production \(succeeded\) \|$'
+      Assert-Line ($section) '^\| Test runs \| 2026-09-14 \(.*\) \| Nightly regression \(11 of 12 passed\) \|$'
+      Assert-Line ($section) '^\| Artifacts: package published \| 2026-09-11 \(.*\) \| Contoso\.Core 2\.1\.0 in contoso-packages \|$'
+      Assert-Line (Get-Section 'Legacy') '^\| Code: TFVC check-in \| 2026-08-01 \(.*\) \| changeset 42 by Dana Evans \|$'
+    }
+
+    It 'summarizes pipelines, and lists them when asked' {
+      $section = Get-Section 'Portfolio'
+      $section | Should -Contain '| Enabled | 1 |'
+      $section | Should -Contain '| Never run | 1 |'
+      Assert-Line ($section) '^Last run: web-ci, 2026-09-14 \(.*\), succeeded\.$'
+      Assert-Line ($section) '^\| old-build \| \\legacy \| Classic \| disabled \| web \|  \|  \|$'
+    }
+
+    It 'summarizes release pipelines with the last deployment, and lists them when asked' {
+      $section = Get-Section 'Portfolio'
+      $section | Should -Contain '| Never released | 1 |'
+      Assert-Line ($section) '^Last deployment: Release-7 of Deploy web to Production, 2026-09-15 \(.*\), succeeded\.$'
+      Assert-Line ($section) '^\| Deploy old \| \\legacy \| disabled \|  \| 2020-01-01 \|$'
+    }
+
+    It 'reports test plans, suites, test cases, and runs' {
+      $t = $script:portfolio.Tests
+      $t.Count | Should -Be 2
+      $t.Active | Should -Be 1
+      $t.Suites | Should -Be 4
+      $t.TestCases | Should -Be 15
+      $section = Get-Section 'Portfolio'
+      $section | Should -Contain '| Test plans | 2 (1 active) |'
+      $section | Should -Contain '| Test runs in the last 90 days | 6 |'
+      $section | Should -Contain '| Release 1 | Active | 3 | 12 | 2026-08-01 | 2026-09-30 | 2026-09-02 |'
+      Assert-Line ($section) '^Last test run: Nightly regression, 2026-09-14 \(.*\), 11 of 12 tests passed\.$'
     }
 
     It 'notices TFVC content in a Git project' {
@@ -209,7 +354,7 @@ Describe 'A full assessment of a fake organization' {
     It 'lists wikis, test plans, service connections, and agent pools' {
       $section = Get-Section 'Portfolio'
       $section | Should -Contain '| Wikis | 1 | Portfolio.wiki (projectWiki) |'
-      $section | Should -Contain '| Test plans | 1 | Release 1 |'
+      $section | Should -Contain '| Test plans | 2 | 1 active, 40 runs, last run 2026-09-14 |'
       $section | Should -Contain '| Service connections | 1 | azurerm |'
       $section | Should -Contain '| Agent pools available | 1 | Azure Pipelines |'
     }
@@ -223,7 +368,9 @@ Describe 'A full assessment of a fake organization' {
     }
 
     It 'names the scope and quotes the server for each area it could not read' {
-      $warnings = @(Get-Section 'Legacy' | Where-Object { $_ -like '- *' })
+      $section = @(Get-Section 'Legacy')
+      $from = [array]::IndexOf($section, '### Warnings')
+      $warnings = @($section[$from..($section.Count - 1)] | Where-Object { $_ -like '- *' })
       $warnings.Count | Should -Be 2
       $warnings[0] | Should -Match "^- Work item counts \(Analytics\): HTTP 403 .*'Analytics \(Read\)'.*Server said: VS403527"
       $warnings[1] | Should -Match "^- Test plans: HTTP 403 .*'Test Management \(Read\)'.*Server said: TF400409"
@@ -280,6 +427,21 @@ Describe 'Test-AdoConnection' {
   }
 }
 
+Describe 'The default report, with Word' {
+
+  BeforeAll {
+    Use-FakeOrganization
+    $script:docxFolder = Join-Path $TestDrive 'reports/docx-only'
+    [void](Invoke-AdoAssessment -Organization 'contoso' -Pat 'client-pat' -Projects 'Portfolio' -ReportFolder $script:docxFolder)
+  }
+
+  It 'writes only the .docx: no Markdown, and no JSON without -SaveJson' {
+    Should -Invoke Export-WordReport -Times 1 -Exactly -Scope Describe -ParameterFilter { $Path -like '*ADO-Assessment-*.docx' }
+    @(Get-ChildItem -Path $script:docxFolder -Filter '*.md').Count | Should -Be 0
+    @(Get-ChildItem -Path $script:docxFolder -Filter '*.json').Count | Should -Be 0
+  }
+}
+
 Describe 'Running from a client file''s parameters' {
 
   BeforeAll {
@@ -304,9 +466,9 @@ Describe 'Running from a client file''s parameters' {
     @($script:FakeRequests | Where-Object Method -ne 'Get') | Should -BeNullOrEmpty
   }
 
-  It 'writes the report and JSON to the client''s report folder' {
+  It 'falls back to the Markdown report in the client''s report folder when there is no Word' {
     @(Get-ChildItem -Path $script:clientFolder -Filter 'ADO-Assessment-*.md').Count | Should -Be 1
-    @(Get-ChildItem -Path $script:clientFolder -Filter 'ADO-Assessment-*.json').Count | Should -Be 1
+    @(Get-ChildItem -Path $script:clientFolder -Filter '*.json').Count | Should -Be 0
   }
 
   It 'does not write the PAT into the report or the JSON' {
@@ -317,5 +479,34 @@ Describe 'Running from a client file''s parameters' {
 
   It 'forgets the PAT after the run' {
     $script:AdoPat | Should -BeNullOrEmpty
+  }
+}
+
+Describe 'Summarizing by default' {
+
+  BeforeAll {
+    Use-FakeOrganization
+    $path = Join-Path $TestDrive 'defaults.md'
+    [void](AssessProjects -All -OutputPath $path)
+    $script:defaultLines = @(Get-Content -Path $path -Encoding UTF8)
+  }
+
+  It 'leaves out team members, people, and the pipeline lists' {
+    $script:defaultLines | Should -Contain '| Team | People | Contributors | Readers | Team admins |'
+    @($script:defaultLines | Where-Object { $_ -like '| Name | Email |*' }) | Should -BeNullOrEmpty
+    @($script:defaultLines | Where-Object { $_ -like '| Pipeline | Folder |*' }) | Should -BeNullOrEmpty
+    @($script:defaultLines | Where-Object { $_ -like '| Release pipeline | Folder |*' }) | Should -BeNullOrEmpty
+    @($script:defaultLines | Where-Object { $_ -like '| Iteration | Start |*' }) | Should -BeNullOrEmpty
+  }
+
+  It 'still summarizes them' {
+    $script:defaultLines | Should -Contain '| User | 5 |'
+    $script:defaultLines | Should -Contain '| Never run | 1 |'
+    $script:defaultLines | Should -Contain '| Never released | 1 |'
+    $script:defaultLines | Should -Contain '| Not started | 0 |'
+  }
+
+  It 'names no client when none is given' {
+    @($script:defaultLines | Where-Object { $_ -like '**Client:**' }) | Should -BeNullOrEmpty
   }
 }

@@ -53,6 +53,14 @@ Describe 'Export-WordReport' -Skip:(-not $script:hasWord) {
       ''
       '## Portfolio'
       ''
+      '| A | B | C | D | E | F | G | H | I | J | K | L |'
+      '|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|'
+      ('| ' + ((1..12 | ForEach-Object { "A cell wide enough to need room $_" }) -join ' | ') + ' |')
+      ''
+      '### At a glance'
+      ''
+      '- stays on the project page'
+      ''
       '### Warnings'
       ''
       '- Test plans: HTTP 403'
@@ -63,7 +71,7 @@ Describe 'Export-WordReport' -Skip:(-not $script:hasWord) {
     ) -join "`n"
     $script:wordBefore = @(Get-Process WINWORD -ErrorAction SilentlyContinue).Count
     $script:docx = Join-Path $TestDrive 'report.docx'
-    $script:returned = Export-WordReport -Markdown $md -Path $script:docx -Organization 'contoso'
+    $script:returned = Export-WordReport -Markdown $md -Path $script:docx -Organization 'contoso' -ClientName 'Contoso Ltd'
     $script:body = Read-DocxPart $script:docx 'word/document.xml'
   }
 
@@ -78,19 +86,36 @@ Describe 'Export-WordReport' -Skip:(-not $script:hasWord) {
     }
   }
 
-  It 'is landscape, with a table of contents' {
-    $script:body | Should -Match 'w:orient="landscape"'
-    $script:body | Should -Match 'TOC \\o'
+  It 'is portrait, with a landscape page only for the section with a wide table' {
+    $pages = @([regex]::Matches($script:body, '<w:pgSz [^>]*/>') | ForEach-Object { $_.Value })
+    $pages.Count | Should -Be 5                                     # one per Word section
+    @($pages | Where-Object { $_ -match 'w:orient="landscape"' }).Count | Should -Be 1
+    $pages[3] | Should -Match 'w:orient="landscape"'               # the project, with its wide table
   }
 
-  It 'starts each section after the cover on a new page, and drops a rule before plain text' {
-    ([regex]::Matches($script:body, '<w:br w:type="page"/>')).Count | Should -Be 3
+  It 'lists projects and their sections in the table of contents' {
+    $script:body | Should -Match 'TOC \\o "1-2"'
+  }
+
+  It 'sets wide tables in a smaller font' {
+    $script:body | Should -Match '<w:sz w:val="14"/>'      # 7pt, in half-points
+  }
+
+  It 'puts the client name under the title' {
+    $script:body | Should -Match 'Contoso Ltd'
+  }
+
+  It 'starts each project and each section on a new page, but keeps At a glance with its project' {
+    # Cover to contents, contents to summary, the project, and its Warnings section, each a
+    # section break; the rule before the closing line adds none.
+    ([regex]::Matches($script:body, '<w:sectPr\b')).Count | Should -Be 5
+    ([regex]::Matches($script:body, '<w:br w:type="page"/>')).Count | Should -Be 0
   }
 
   It 'has a confidential header and a page X of Y footer' {
     $all = (1..3 | ForEach-Object { Read-DocxPart $script:docx "word/header$_.xml" }) -join ''
     $all | Should -Match 'Confidential: contains personnel data'
-    $all | Should -Match 'contoso'
+    $all | Should -Match 'Contoso Ltd: Azure DevOps assessment'
     $feet = (1..3 | ForEach-Object { Read-DocxPart $script:docx "word/footer$_.xml" }) -join ''
     $feet | Should -Match 'PAGE'
     $feet | Should -Match 'NUMPAGES'
