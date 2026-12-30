@@ -41,11 +41,16 @@ public domain under the Unlicense. See [License and authorship](#license-and-aut
 - Describes **how the teams work**: backlog levels and how well parent links are used, how bugs
   are tracked, customized board columns, sprint length and cadence, planning increments, and area
   paths that teams share or that no team owns.
+- Shows **how each team works**, from what it finished in the last 90 days: sprint length, how much
+  was in a sprint and closed on time, whether items had tasks and estimates, capacity, WIP limits,
+  and cycle time.
 - **Summarizes** build and release pipelines (YAML or classic, enabled or not, how recently run),
   people (by kind, role, and access level), and test plans (suites, test cases, runs). Switches in
   the client file list every pipeline, person, and team member as well.
 - Writes **a Word report**. With `-SaveJson` it also writes a JSON file for other tools, holding
   everything the report shows plus the descriptors and ids behind it.
+- Optionally writes **an anonymized report** (`-AnonymizedReport`) to give to an AI for its opinion
+  of how the teams work: the same numbers, with names replaced by aliases.
 - The **Word report is printable**: portrait pages, turned landscape only for a section with a
   table too wide for portrait, with a cover page, table of contents, and page numbers.
 - Degrades gracefully: an area the token cannot read is reported as `n/a` with a warning, and the
@@ -58,6 +63,7 @@ public domain under the Unlicense. See [License and authorship](#license-and-aut
 | Project               | Process (and parent, for inherited processes), source control, visibility, state, description, last activity |
 | Last activity         | Last Git push and TFVC check-in, work item change, pipeline run, deployment, test run, package published |
 | How the teams work    | Observations from the backlog levels, parent links, team settings, boards, sprints, and areas |
+| How each team works   | Per team, over the last 90 days: items done, share in a sprint and closed by its end, with tasks, estimated, tasks with hours, median cycle time; plus sprint length, sprint goals, capacity, and WIP limits |
 | Area paths            | Every area path, the teams that own it, and its work items                       |
 | Iterations            | Counts, dates covered, finished, in progress, and not started, most common length, per-team copies; listed with `$ShowIterations` |
 | Teams                 | Team admins, role mix, area paths, bug tracking, sprints, board columns; a matrix of which team owns which area; members with `$ShowMembers` |
@@ -86,6 +92,16 @@ of contents.
 Each service connection brings four internal groups of its own (Endpoint Administrators, Endpoint
 Readers, and two Team Foundation groups), which Azure DevOps lists alongside the project's groups.
 They are left out, as are team groups, which appear under Teams.
+
+*How each team works* reads a dated iteration of six weeks or less as a sprint. Its *Looks like*
+column is a rule of thumb: 70% or more of the finished items in a sprint reads as sprints, 30% or
+less as continuous flow, and anything between as mixed. When teams share an area path, an item goes
+to the team that selected its iteration; if that does not settle it, it counts for each of them and
+the report says so. The section is left out when Analytics cannot be read.
+
+Sprint goals are read from the [Sprint Goal](https://marketplace.visualstudio.com/items?itemName=keesschollaart.sprint-goal)
+extension: how many of a team's sprints in the last 180 days have a goal, and how many were marked
+achieved. The text of a goal is never kept. Goals a team keeps anywhere else do not show.
 
 Contributors and Readers are the members of the project's built-in groups of those names, after
 expanding nested groups. A person in both counts in both.
@@ -126,6 +142,8 @@ tool needs write access, and a token with write scopes should not be used for it
 | Analytics                     | Work item counts per type, area, team, and parent; last change; test runs                  | Counts show `n/a`; types still listed        |
 | Build                         | Build pipeline definitions, YAML or classic, latest run                                    | Pipelines show `n/a`                         |
 | Code                          | Git repositories, default branch, size, branch count, last commit, TFVC detection          | Repos show `n/a`                             |
+| Extension Data                | Whether teams save sprint goals in the Sprint Goal extension                               | Sprint goals show `n/a`                      |
+| Extensions                    | Whether the Sprint Goal extension is installed                                             | Worked out from the saved goals if possible  |
 | Graph                         | Security groups, nested group expansion, team rosters, display names and emails            | Teams and People sections show `n/a`         |
 | Member Entitlement Management | Access level (Basic, Stakeholder, Visual Studio) and last access date                      | Access level columns omitted from People     |
 | Packaging                     | Artifact feeds scoped to the project and their package counts                              | Feeds show `n/a`                             |
@@ -181,6 +199,9 @@ folder is gitignored, so the PAT, the client's details, and the reports never le
    `$ShowMembers`, `$ShowPeople`, `$ShowPipelines`, `$ShowReleasePipelines`, or `$ShowIterations`
    to `$true`.
 
+   Set `$AnonymizedReport` to `$true` to also write an
+   [anonymized report](#anonymized-report-for-an-ai).
+
    `https://contoso.visualstudio.com/` URLs work too.
 
 3. Optionally set `$TestConnectionOnly = $true` and run the file once to confirm the token works and
@@ -211,6 +232,7 @@ The client file calls `src/AssessADO.ps1` with parameters, which you can also do
 .\src\AssessADO.ps1 -Organization contoso -Pat $pat -CsvPath .\projects.csv -ReportFolder .\clients\contoso\reports
 .\src\AssessADO.ps1 -Organization contoso -Pat $pat -TestConnection
 .\src\AssessADO.ps1 -Organization contoso -Pat $pat -All -ClientName Contoso -ShowPipelines -ShowPeople
+.\src\AssessADO.ps1 -Organization contoso -Pat $pat -All -AnonymizedReport
 ```
 
 The CSV can be a plain list, one project name per line. A header row named `Project`, `Name`, or
@@ -258,6 +280,7 @@ A client file writes to `clients/<client>/reports/`. Run without one, the script
 | ------------------------------------- | -------------------------------------------------------- |
 | `ADO-Assessment-<yyyyMMdd-HHmm>.docx` | The report, laid out for printing                        |
 | `ADO-Assessment-<yyyyMMdd-HHmm>.json` | With `-SaveJson` only: the data behind the report        |
+| `ADO-Assessment-Anonymized-<yyyyMMdd-HHmm>.md` | With `-AnonymizedReport` only: the report without names, for an AI |
 
 The Word report is built by Word itself, on your Normal template with Word's built-in styles:
 portrait pages, a cover page, a table of contents, each project and section starting on a new
@@ -268,6 +291,31 @@ report is written as Markdown first; that `.md` file is kept only when Word is n
 new one cannot be saved over it.
 
 Progress and warnings are written to the console. There is no separate log file.
+
+### Anonymized report for an AI
+
+With `-AnonymizedReport` (`$AnonymizedReport = $true` in a client file), the run also writes a
+Markdown file to paste into an AI. It opens with instructions asking for an opinionated assessment:
+how the teams are working, how each team works (Scrum-like, Kanban-like, sprints in name only),
+concerns, and improvement ideas. The report follows, with the client's
+names replaced.
+
+- **Aliases.** Projects, teams, area paths, repositories, test plans, people, and so on become
+  `Team 4`, `Project 1\Area 3`, or `Person 2`. The same name gets the same alias throughout one file.
+  Numbering can change from run to run.
+- **Hints.** An alias can carry a generic word, as in `Team 4 (testing)` or `Test plan 2 (formal)`,
+  so the AI can recognize a specialty team or a release phase. Hints come only from the list in
+  `Get-AliasHint`.
+- **Kept.** Counts, dates, settings, and Azure DevOps' own terms, such as User Story or Contributors.
+- **Left out.** The client, the organization, URLs, email addresses, descriptions, package names, and
+  the text of warnings. People and pipelines are only summarized, whatever the `$Show` settings.
+- **Checked.** Before the file is written, every word in it must be one the script writes itself, and
+  no real name of several words may appear. If anything is found, the file is not written and the
+  console says what was found. The main report is not affected.
+
+The file has no names, but it is not anonymous to someone who knows the organization: its exact
+counts and dates could be recognized. Skim it, and check that your agreement with the client allows
+it, before giving it to an AI service.
 
 ## Handle the output with care
 
@@ -308,7 +356,7 @@ Invoke-Pester -Path tests -Output Detailed
 ```
 
 The suite needs [Pester](https://pester.dev) 5 or later, and no PAT: it never touches Azure DevOps
-or Windows Credential Manager. Tests like this are called **hermetic**. It has three layers:
+or Windows Credential Manager. Tests like this are called **hermetic**. It has these layers:
 
 - **Read-only guarantee.** The script's syntax tree is checked to confirm that only
   `Invoke-AdoGet` makes web requests, that every one passes `-Method Get` with no body, and that
@@ -317,6 +365,8 @@ or Windows Credential Manager. Tests like this are called **hermetic**. It has t
 - **Unit tests** for paging, error handling, nested group expansion, running with parameters,
   the client file template, and the report formatting helpers, with the web request replaced by a
   mock.
+- **Anonymized report tests** that run a full assessment and check that no name from the fake
+  organization is in the file, and that nothing is written when one gets through.
 - **Word tests** that build a small Word report through the real Word and check its styles, page
   layout, header, and footer. They run only where Word is installed, so GitHub Actions skips them.
 - **End-to-end tests** that run a full assessment against a small fake organization

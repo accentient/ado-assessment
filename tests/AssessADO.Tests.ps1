@@ -607,3 +607,108 @@ Describe 'Report formatting helpers' {
     Measure-ClassificationNodes $tree | Should -Be 5
   }
 }
+
+Describe 'How each team works' {
+
+  It 'reads <Share> of 20 items in a sprint, with limits <Limits>, as "<Text>"' -ForEach @(
+    @{ Share = 14; Limits = @(5, 5); Text = 'sprints' }
+    @{ Share = 6;  Limits = @(0, 0); Text = 'continuous flow' }
+    @{ Share = 6;  Limits = @(3, 5); Text = 'continuous flow, with WIP limits' }
+    @{ Share = 10; Limits = $null;   Text = 'mixed' }
+  ) {
+    Get-TeamWorkStyle ([pscustomobject]@{ Done = 20; InSprint = $Share; WipLimits = $Limits }) | Should -Be $Text
+  }
+
+  It 'does not judge a team with few finished items' {
+    Get-TeamWorkStyle ([pscustomobject]@{ Done = 9; InSprint = 9; WipLimits = $null }) | Should -Be 'too few items to tell'
+  }
+
+  It 'takes the median, and none of nothing' {
+    Get-MedianValue @(9, 1, 2) | Should -Be 2
+    Get-MedianValue @(4, 1, 2, 9) | Should -Be 3
+    Get-MedianValue @() | Should -BeNullOrEmpty
+  }
+
+  Context 'teams that share an area' {
+
+    BeforeAll {
+      $script:AnalyticsBase = 'https://analytics.dev.azure.com/contoso/'
+      $day = { param($n) (Get-Date).Date.AddDays($n).ToString('yyyy-MM-dd') }
+      $sprints = 'Red', 'Blue' | ForEach-Object { [pscustomobject]@{ Path = "P\S1\$_"; Start = (& $day -10); Finish = (& $day 3); Days = 14 } }
+      $newTeam = { param($Name, $Iteration, $Bugs) [pscustomobject]@{ Name = $Name; AreaField = 'System.AreaPath'; Areas = @([pscustomobject]@{ Path = 'P'; IncludeChildren = $true })
+          Iterations = @($Iteration); BugsBehavior = $Bugs; Capacity = $null; Board = $null } }
+      $script:sharedProject = [pscustomobject]@{
+        WorkItems = [pscustomobject]@{ ByArea = @(); Iterations = $sprints }
+        TeamSetup = [pscustomobject]@{
+          Teams = @((& $newTeam 'Red' $sprints[0] 'asRequirements'), (& $newTeam 'Blue' $sprints[1] 'asTasks')); BugTypes = @('Bug')
+          BacklogLevels = @([pscustomobject]@{ Kind = 'requirement'; Types = @("Dev's Story") }, [pscustomobject]@{ Kind = 'task'; Types = @('Task') })
+        }
+      }
+      $item = { param($Id, $Type, $Path) [pscustomobject]@{ WorkItemId = $Id; WorkItemType = $Type; CompletedDate = (Get-Date).AddDays(-2).ToString('o')
+          Area = [pscustomobject]@{ AreaPath = 'P\X' }; Iteration = [pscustomobject]@{ IterationPath = $Path } } }
+      $script:sharedItems = @((& $item 1 "Dev's Story" 'P\S1\Red'), (& $item 2 "Dev's Story" 'P'), (& $item 3 'Bug' 'P\S1\Blue'), (& $item 4 'Bug' 'P\S1\Red'))
+      # Refuses the estimate fields, as an organization without one of them would.
+      Mock Invoke-AdoGet { if ($Uri -like '*StoryPoints*') { throw 'no such field' }; $script:sharedItems }
+      $script:work = Get-ProjectTeamWork ([pscustomobject]@{ name = 'P' }) $script:sharedProject
+    }
+
+    It 'tells them apart by the sprints each selected, and counts the rest for both' {
+      $red, $blue = $script:work.Teams
+      $red.Done, $red.InSprint, $red.OnTime, $red.Shared | Should -Be @(3, 2, 2, 1)
+      $blue.Done, $blue.InSprint, $blue.Shared | Should -Be @(1, 0, 1)      # its bugs are tracked as tasks
+      (Get-TeamWorkLines $script:work) -join "`n" | Should -BeLike '*count for each of them: Red (33%), Blue (100%)*'
+    }
+
+    It 'still counts the items when the estimate fields are refused' {
+      $script:work.Teams[0].Estimated | Should -BeNullOrEmpty
+      Get-TeamWorkLines $script:work | Should -Contain '| Red | 3 | 67% | 100% | 0% | n/a | 0 | n/a |  |'
+      Should -Invoke Invoke-AdoGet -Times 2 -Exactly -Scope Context
+      Should -Invoke Invoke-AdoGet -Scope Context -ParameterFilter { $Uri -match "Dev(''|%27%27)s%20Story" -and $Uri.Length -lt 3000 }
+    }
+  }
+}
+
+Describe 'Sprint goals from the Sprint Goal extension' {
+
+  BeforeEach {
+    $script:SprintGoalCache = $null
+    $script:ExtensionBase = 'https://extmgmt.dev.azure.com/contoso/'
+    Mock Write-Host { }
+  }
+
+  It 'builds the key the extension uses' {
+    Get-SprintGoalKey '11111111-2222-3333-4444-555555555555' 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' | Should -Be 'sprintConfig.11111111-2222-3aaaaaaaa-bbbb-c'
+  }
+
+  It 'is <State> when the extension list gives <List> and the saved goals give <Docs>' -ForEach @(
+    @{ List = 'none'; Docs = 'none'; State = 'notInstalled' }
+    @{ List = 'on';   Docs = 404;    State = 'installed' }
+    @{ List = 'off';  Docs = 'none'; State = 'disabled' }
+    @{ List = 'on';   Docs = 401;    State = 'notReadable' }
+    @{ List = 401;    Docs = 'none'; State = 'installed' }
+    @{ List = 401;    Docs = 404;    State = 'notReadable' }
+    @{ List = 401;    Docs = 401;    State = 'notReadable' }
+  ) {
+    Mock Invoke-AdoGet {
+      $answer = if ($Uri -like '*/Documents*') { $Docs } else { $List }
+      if ($answer -is [int]) { throw (New-FakeHttpError $answer 'refused') }
+      # One unit, as the real function returns its list, with another extension or setting first.
+      $list = @([pscustomobject]@{ publisherId = 'ms'; extensionId = 'other'; id = 'other'; installState = [pscustomobject]@{ flags = 'disabled' } })
+      if ($answer -ne 'none') { $list += [pscustomobject]@{ publisherId = 'keesschollaart'; extensionId = 'sprint-goal'; installState = [pscustomobject]@{ flags = $(if ($answer -eq 'off') { 'disabled, trusted' } else { 'none' }) } } }
+      return , $list
+    }
+    (Get-AdoSprintGoals).State | Should -Be $State
+    [void](Get-AdoSprintGoals)
+    Should -Invoke Invoke-AdoGet -Times $(if ($State -eq 'notInstalled') { 1 } else { 2 }) -Exactly      # cached
+  }
+
+  It 'words the note for <State>' -ForEach @(
+    @{ State = 'notInstalled'; Goals = $null; Text = '*The Sprint Goal extension is not installed*' }
+    @{ State = 'notReadable';  Goals = $null; Text = '*n/a. The token could not read*' }
+    @{ State = 'disabled';     Goals = @{ Checked = 6; Set = 0; Achieved = 0; Current = $false }; Text = '*installed but disabled, but no team with recent sprints (1) saved a goal*' }
+  ) {
+    $team = [pscustomobject]@{ Name = 'Red'; Goals = $(if ($Goals) { [pscustomobject]$Goals }); Iterations = @() }
+    $notes = Get-PracticeNotes ([pscustomobject]@{ WorkItems = $null; TeamSetup = [pscustomobject]@{ Teams = @($team); BacklogLevels = @(); SprintGoals = $State } })
+    ($notes -join "`n") | Should -BeLike $Text
+  }
+}

@@ -35,6 +35,10 @@ $ShowPipelines = $false          # every build pipeline
 $ShowReleasePipelines = $false   # every classic release pipeline
 $ShowIterations = $false         # every iteration, two levels below the project
 
+# Also write an anonymized Markdown report, with names replaced by aliases, to give to an AI for
+# its opinion of how the teams work. Skim it before sharing it.
+$AnonymizedReport = $false
+
 # --------------------------------------------------------------------------------------------
 # Nothing below needs changing.
 
@@ -47,7 +51,7 @@ $arguments = @{
   ReportFolder   = Join-Path $PSScriptRoot 'reports'
   ClientName     = $ClientName
 }
-foreach ($switch in 'ShowMembers', 'ShowPeople', 'ShowPipelines', 'ShowReleasePipelines', 'ShowIterations') {
+foreach ($switch in 'ShowMembers', 'ShowPeople', 'ShowPipelines', 'ShowReleasePipelines', 'ShowIterations', 'AnonymizedReport') {
   if (Get-Variable -Name $switch -ValueOnly -ErrorAction SilentlyContinue) { $arguments[$switch] = $true }
 }
 if ($TestConnectionOnly) { $arguments.TestConnection = $true }

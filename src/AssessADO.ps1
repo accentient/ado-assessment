@@ -36,6 +36,9 @@
   List the iterations (two levels below the project), not just the summary.
 .PARAMETER SaveJson
   Also write a .json file next to the report with all the data collected, for other tools.
+.PARAMETER AnonymizedReport
+  Also write ADO-Assessment-Anonymized-<timestamp>.md: the report with the client's names replaced
+  by aliases, and instructions for an AI to give its opinion of how the teams work.
 .OUTPUTS
   The assessment objects, one per project.
 #>
@@ -55,7 +58,8 @@ param(
   [switch]$ShowPipelines,
   [switch]$ShowReleasePipelines,
   [switch]$ShowIterations,
-  [switch]$SaveJson
+  [switch]$SaveJson,
+  [switch]$AnonymizedReport
 )
 
 function Main {
@@ -281,6 +285,7 @@ function Connect-Ado {
   $script:ReleaseBase   = "https://vsrm.dev.azure.com/$org/"
   $script:AnalyticsBase = "https://analytics.dev.azure.com/$org/"
   $script:MemBase       = "https://vsaex.dev.azure.com/$org/"
+  $script:ExtensionBase = "https://extmgmt.dev.azure.com/$org/"
 
   # A PAT passed in (from a client file) wins over Windows Credential Manager.
   $pat = $script:AdoPat
@@ -553,6 +558,45 @@ function Get-AdoEntitlementMap {
     $script:EntitlementMap = $map
   }
   return $script:EntitlementMap
+}
+
+function Get-AdoSprintGoals {
+  <#
+    What the "Sprint Goal" Marketplace extension (keesschollaart.sprint-goal) has saved, read once
+    for the organization. State is installed, disabled, notInstalled, or notReadable. Goals maps
+    the extension's key for a sprint and team to whether the goal was marked achieved. The text of
+    a goal is not kept. Never throws: goals are a detail the assessment can do without.
+  #>
+  if ($null -ne $script:SprintGoalCache) { return $script:SprintGoalCache }
+  $status = { param($e) try { [int]$e.Exception.Response.StatusCode } catch { 0 } }
+  $state = $null; $goals = @{}
+  try {
+    $all = Invoke-AdoGet -Uri ($script:ExtensionBase + '_apis/extensionmanagement/installedextensions?includeDisabledExtensions=true&api-version=7.1-preview.1') -AllPages
+    $found = @($all | Where-Object { $_.publisherId -eq 'keesschollaart' -and $_.extensionId -eq 'sprint-goal' })[0]
+    $state = if (-not $found) { 'notInstalled' } elseif ([string]$found.installState.flags -match '\bdisabled\b') { 'disabled' } else { 'installed' }
+  } catch { }      # without Extensions (Read), the saved goals can still answer
+  if ($state -ne 'notInstalled') {
+    try {
+      $docs = Invoke-AdoGet -Uri ($script:ExtensionBase + '_apis/ExtensionManagement/InstalledExtensions/keesschollaart/sprint-goal/Data/Scopes/Default/Current/Collections/%24settings/Documents?api-version=7.1-preview.1') -AllPages
+      foreach ($d in @($docs)) {
+        if ($d -and $d.id -like 'sprintConfig.*' -and $d.value -and -not [string]::IsNullOrWhiteSpace([string]$d.value.goal)) { $goals[[string]$d.id] = [bool]$d.value.goalAchieved }
+      }
+      if (-not $state) { $state = 'installed' }
+    } catch {
+      # Installed with nothing saved yet is also a 404: there is no collection to read.
+      if (-not $state -or (& $status $_) -ne 404) { $state = 'notReadable' }
+    }
+  }
+  if ($state -eq 'notReadable') {
+    Write-Host "  ! Could not read sprint goals (needs 'Extensions (Read)' and 'Extension Data (Read)'). They will show as n/a." -ForegroundColor Yellow
+  }
+  $script:SprintGoalCache = [pscustomobject]@{ State = $state; Goals = $goals }
+  return $script:SprintGoalCache
+}
+
+function Get-SprintGoalKey([string]$IterationId, [string]$TeamId) {
+  # The extension's own key: the first 15 characters of each id.
+  return 'sprintConfig.' + $IterationId.Substring(0, [math]::Min(15, $IterationId.Length)) + $TeamId.Substring(0, [math]::Min(15, $TeamId.Length))
 }
 
 function Get-AdoAllFeeds {
@@ -1396,6 +1440,7 @@ function Get-ProjectTeamSetup($ProjectRef, $Project) {
     $Project.Errors.Add("Backlog levels: $($_.Exception.Message)")
   }
   $visibilities = New-Object System.Collections.Generic.List[object]
+  $sprintGoals = Get-AdoSprintGoals
   $requirement = @($levels | Where-Object { $_.Kind -eq 'requirement' })[0]
 
   $today = (Get-Date).ToString('yyyy-MM-dd')
@@ -1405,7 +1450,7 @@ function Get-ProjectTeamSetup($ProjectRef, $Project) {
     $row = [ordered]@{
       Name = [string]$t.name; IsDefault = ([string]$t.id -eq [string]$defaultTeam.id)
       AreaField = $null; DefaultArea = $null; Areas = @(); BugsBehavior = $null
-      Iterations = @(); CurrentSprint = $null; Board = $null
+      Iterations = @(); CurrentSprint = $null; Capacity = $null; Goals = $null; Board = $null
     }
     try {
       $settings = & $work $t 'teamsettings'
@@ -1419,9 +1464,29 @@ function Get-ProjectTeamSetup($ProjectRef, $Project) {
       $row.Iterations = @($it.value | Where-Object { $_ } | ForEach-Object {
           $start = $null; $finish = $null
           if ($_.attributes) { $start = ConvertTo-DayString $_.attributes.startDate; $finish = ConvertTo-DayString $_.attributes.finishDate }
-          [pscustomobject]@{ Path = [string]$_.path; Start = $start; Finish = $finish; Days = (Get-DayCount $start $finish) }
+          [pscustomobject]@{ Id = [string]$_.id; Path = [string]$_.path; Start = $start; Finish = $finish; Days = (Get-DayCount $start $finish) }
         })
       $row.CurrentSprint = @($row.Iterations | Where-Object { $_.Start -and $_.Finish -and $_.Start -le $today -and $_.Finish -ge $today })[0]
+      if ($sprintGoals.State -in 'installed', 'disabled') {
+        $recent = @(Get-RecentSprints $row.Iterations $today)
+        $keys = @($recent | ForEach-Object { Get-SprintGoalKey $_.Id ([string]$t.id) } | Where-Object { $sprintGoals.Goals.ContainsKey($_) })
+        $row.Goals = [pscustomobject]@{
+          Checked = $recent.Count; Set = $keys.Count; Achieved = @($keys | Where-Object { $sprintGoals.Goals[$_] }).Count
+          Current = [bool]($row.CurrentSprint -and $sprintGoals.Goals.ContainsKey((Get-SprintGoalKey $row.CurrentSprint.Id ([string]$t.id))))
+        }
+      }
+      # Whether anyone entered capacity for the current sprint and the one before it. Whose
+      # capacity, and how much, is not kept.
+      try {
+        $checked = @(Get-RecentSprints $row.Iterations $today | Select-Object -First 2)
+        $set = 0
+        foreach ($s in $checked) {
+          $c = & $work $t "teamsettings/iterations/$($s.Id)/capacities"
+          $members = if ($null -ne $c.PSObject.Properties['teamMembers']) { @($c.teamMembers) } else { @($c.value) }
+          if (@($members | Where-Object { $_ } | ForEach-Object { $_.activities } | Where-Object { $_.capacityPerDay -gt 0 }).Count -gt 0) { $set++ }
+        }
+        $row.Capacity = [pscustomobject]@{ Set = $set; Checked = $checked.Count }
+      } catch { $row.Capacity = $null }      # shown as n/a
       if ($requirement) {
         $board = @((& $work $t 'boards').value | Where-Object { $_.name -eq $requirement.Name })[0]
         if ($board) {
@@ -1432,7 +1497,8 @@ function Get-ProjectTeamSetup($ProjectRef, $Project) {
               $states = @($col.stateMappings.PSObject.Properties | ForEach-Object { [string]$_.Value })
               ($col.name -notin $states) -or $col.isSplit
             } | ForEach-Object { [string]$_.name })
-          $row.Board = [pscustomobject]@{ Name = [string]$board.name; Columns = @($columns | ForEach-Object { [string]$_.name }); CustomColumns = $custom }
+          $row.Board = [pscustomobject]@{ Name = [string]$board.name; Columns = @($columns | ForEach-Object { [string]$_.name }); CustomColumns = $custom
+            WipLimits = @($columns | Where-Object { $_.columnType -eq 'inProgress' } | ForEach-Object { [int]$_.itemLimit }) }
         }
       }
     } catch {
@@ -1456,8 +1522,125 @@ function Get-ProjectTeamSetup($ProjectRef, $Project) {
     Teams         = $teams.ToArray()
     BacklogLevels = $levels
     BugTypes      = $bugTypes
+    SprintGoals   = $sprintGoals.State
     DefaultTeam   = [string]$defaultTeam.name
   }
+}
+
+function Get-RecentSprints($Iterations, [string]$Today, [int]$Days = 180) {
+  # The sprints a team selected that are in progress or finished lately, newest first. Six weeks
+  # or less is a sprint; anything longer is a release or a planning increment.
+  $since = ([datetime]$Today).AddDays(-$Days).ToString('yyyy-MM-dd')
+  return @($Iterations | Where-Object { $_ -and $_.Days -and $_.Days -le 42 -and $_.Start -le $Today -and $_.Finish -ge $since } | Sort-Object Start -Descending)
+}
+
+function Get-MedianValue([double[]]$Values) {
+  if (-not $Values -or $Values.Count -eq 0) { return $null }
+  $v = @($Values | Sort-Object)
+  $mid = [int][math]::Floor($v.Count / 2)
+  if ($v.Count % 2) { return $v[$mid] }
+  return ($v[$mid - 1] + $v[$mid]) / 2
+}
+
+function Get-ProjectTeamWork($ProjectRef, $Project) {
+  <#
+    What each team did lately, as evidence of how it works: the backlog items it finished in the
+    last 90 days, how many were in a sprint and closed by its end, how many had tasks, estimates,
+    or hours, and the cycle time. Only counts are kept. Returns $null when the team settings or
+    the Analytics counts could not be read; the warning for those is already recorded.
+  #>
+  $setup = $Project.TeamSetup; $wi = $Project.WorkItems
+  if (-not $setup -or -not $wi -or $null -eq $wi.ByArea) { return $null }
+  $teams = @($setup.Teams | Where-Object { $_.AreaField -eq 'System.AreaPath' })
+  $backlogTypes = @($setup.BacklogLevels | Where-Object { $_.Kind -eq 'requirement' } | ForEach-Object { $_.Types })
+  $taskTypes = @($setup.BacklogLevels | Where-Object { $_.Kind -eq 'task' } | ForEach-Object { $_.Types })
+  $bugTypes = @($setup.BugTypes)
+  if ($teams.Count -eq 0 -or $backlogTypes.Count -eq 0) { return $null }
+
+  $now = Get-Date
+  $since = $now.Date.AddDays(-90)
+  # Tasks are often closed well before their parent, so reach further back than the 90 days.
+  $from = $now.ToUniversalTime().AddDays(-150).ToString('yyyy-MM-ddT00:00:00Z')
+  $types = @(@($backlogTypes) + $bugTypes + $taskTypes | Where-Object { $_ } | Select-Object -Unique)
+  $typeFilter = ($types | ForEach-Object { "WorkItemType eq '$([uri]::EscapeDataString(($_ -replace "'", "''")))'" }) -join ' or '
+  $base = $script:AnalyticsBase + [uri]::EscapeDataString($ProjectRef.name) + '/_odata/v4.0-preview/WorkItems'
+  $fields = 'WorkItemId,WorkItemType,ParentWorkItemId,StateCategory,CompletedDate,CycleTimeDays'
+  $estimates = 'StoryPoints,Effort,Size,OriginalEstimate,RemainingWork,CompletedWork'
+  $rest = "&`$expand=Area(`$select=AreaPath),Iteration(`$select=IterationPath)" +
+    "&`$filter=($typeFilter) and (CompletedDate ge $from or StateCategory eq 'InProgress' or StateCategory eq 'Resolved')"
+  $hasEstimates = $true
+  try { $items = Invoke-AdoGet -Uri ($base + "?`$select=$fields,$estimates" + $rest) -AllPages }
+  catch {
+    # An organization whose processes lack one of the estimate fields may refuse the query.
+    $hasEstimates = $false
+    $items = Invoke-AdoGet -Uri ($base + "?`$select=$fields" + $rest) -AllPages
+  }
+
+  $sprints = @{}
+  foreach ($i in @($wi.Iterations)) { if ($i -and $i.Days -and $i.Days -le 42) { $sprints[$i.Path] = $i } }
+  $selected = @{}; $sums = [ordered]@{}
+  foreach ($t in $teams) {
+    $selected[$t.Name] = @{}
+    foreach ($i in @($t.Iterations)) { if ($i) { $selected[$t.Name][$i.Path] = $true } }
+    $sums[$t.Name] = @{ Done = 0; InSprint = 0; OnTime = 0; WithTasks = 0; Estimated = 0; Tasks = 0; TasksWithHours = 0; InProgress = 0; Shared = 0
+      Cycle = (New-Object System.Collections.Generic.List[double]) }
+  }
+  $parentsOfTasks = New-Object 'System.Collections.Generic.HashSet[string]'
+  foreach ($w in @($items)) { if ($w -and $w.WorkItemType -in $taskTypes -and $w.ParentWorkItemId) { [void]$parentsOfTasks.Add([string]$w.ParentWorkItemId) } }
+
+  $ownersOf = @{}
+  foreach ($w in @($items)) {
+    if (-not $w) { continue }
+    $area = [string]$w.Area.AreaPath
+    if (-not $ownersOf.ContainsKey($area)) { $ownersOf[$area] = @($teams | Where-Object { Test-AreaOwned $area $_.Areas }) }
+    $owners = @($ownersOf[$area])
+    if ($owners.Count -eq 0) { continue }
+    $path = [string]$w.Iteration.IterationPath
+    # Teams that share an area are often told apart by sprints only one of them selected.
+    if ($owners.Count -gt 1) {
+      $byIteration = @($owners | Where-Object { $selected[$_.Name].ContainsKey($path) })
+      if ($byIteration.Count -gt 0) { $owners = $byIteration }
+    }
+    $completed = $null
+    if ($w.CompletedDate) { $completed = ([datetime]$w.CompletedDate); if ($completed.Kind -eq [DateTimeKind]::Utc) { $completed = $completed.ToLocalTime() } }
+    $isTask = $w.WorkItemType -in $taskTypes
+    foreach ($t in $owners) {
+      $s = $sums[$t.Name]
+      if (-not $isTask -and $w.WorkItemType -in $bugTypes -and $t.BugsBehavior -ne 'asRequirements') { continue }
+      if (-not $completed) { if (-not $isTask) { $s.InProgress++ }; continue }
+      if ($completed -lt $since) { continue }
+      if ($isTask) {
+        $s.Tasks++
+        if ($w.OriginalEstimate -or $w.RemainingWork -or $w.CompletedWork) { $s.TasksWithHours++ }
+        continue
+      }
+      $s.Done++
+      if ($owners.Count -gt 1) { $s.Shared++ }
+      $sprint = $sprints[$path]
+      if ($sprint) {
+        $s.InSprint++
+        if ($completed.ToString('yyyy-MM-dd') -le $sprint.Finish) { $s.OnTime++ }
+      }
+      if ($parentsOfTasks.Contains([string]$w.WorkItemId)) { $s.WithTasks++ }
+      if ($w.StoryPoints -or $w.Effort -or $w.Size) { $s.Estimated++ }
+      if ($null -ne $w.CycleTimeDays) { $s.Cycle.Add([double]$w.CycleTimeDays) }
+    }
+  }
+
+  $today = $now.ToString('yyyy-MM-dd')
+  $rows = foreach ($t in $teams) {
+    $s = $sums[$t.Name]
+    $lengths = @(Get-RecentSprints $t.Iterations $today | Group-Object Days | Sort-Object Count -Descending | ForEach-Object { [pscustomobject]@{ Days = [int]$_.Name; Count = $_.Count } })
+    [pscustomobject]@{
+      Name = $t.Name; SprintLengths = $lengths; Capacity = $t.Capacity; Goals = $t.Goals
+      WipLimits = $(if ($t.Board) { @($t.Board.WipLimits) } else { $null })
+      Done = $s.Done; InSprint = $s.InSprint; OnTime = $s.OnTime; WithTasks = $s.WithTasks
+      Estimated = $(if ($hasEstimates) { $s.Estimated } else { $null }); Tasks = $s.Tasks
+      TasksWithHours = $(if ($hasEstimates) { $s.TasksWithHours } else { $null })
+      CycleDays = (Get-MedianValue $s.Cycle.ToArray()); InProgress = $s.InProgress; Shared = $s.Shared
+    }
+  }
+  return [pscustomobject]@{ Teams = @($rows); SprintGoals = $setup.SprintGoals }
 }
 
 function Get-ProjectExtras($ProjectRef, $Project) {
@@ -1551,7 +1734,8 @@ function Invoke-AdoAssessment {
     [switch]$ShowPipelines,
     [switch]$ShowReleasePipelines,
     [switch]$ShowIterations,
-    [switch]$SaveJson
+    [switch]$SaveJson,
+    [switch]$AnonymizedReport
   )
 
   if ([string]::IsNullOrWhiteSpace($Organization) -or $Organization -match 'YOUR-ORG') {
@@ -1581,6 +1765,7 @@ function Invoke-AdoAssessment {
     ShowReleasePipelines = $ShowReleasePipelines
     ShowIterations       = $ShowIterations
     SaveJson             = $SaveJson
+    AnonymizedReport     = $AnonymizedReport
   }
   try {
     if ($TestConnection) { Test-AdoConnection; return }
@@ -1616,6 +1801,9 @@ function AssessProjects {
     every person, build pipeline, release pipeline, and iteration instead of only summarizing them.
   .PARAMETER SaveJson
     Also write a .json file next to the report with all the data collected, for other tools.
+  .PARAMETER AnonymizedReport
+    Also write ADO-Assessment-Anonymized-<timestamp>.md in the same folder: the report with the
+    client's names replaced by aliases, for an AI to read.
   .OUTPUTS
     The assessment objects, one per project, so you can inspect or pipe them.
   #>
@@ -1631,7 +1819,8 @@ function AssessProjects {
     [switch]$ShowPipelines,
     [switch]$ShowReleasePipelines,
     [switch]$ShowIterations,
-    [switch]$SaveJson
+    [switch]$SaveJson,
+    [switch]$AnonymizedReport
   )
 
   Connect-Ado
@@ -1641,6 +1830,7 @@ function AssessProjects {
   $script:FeedCache = $null
   $script:OrgFeedCache = @{}
   $script:EntitlementMap = $null
+  $script:SprintGoalCache = $null
 
   # Resolve requested names against the organization
   $available = @(Get-AdoAllProjects)
@@ -1693,6 +1883,7 @@ function AssessProjects {
       Feeds      = $null
       Tests      = $null
       TeamSetup  = $null
+      TeamWork   = $null
       Extras     = $null
       Activity   = @()
       LastActivity = $null
@@ -1703,6 +1894,7 @@ function AssessProjects {
     $project.Security  = Invoke-Collector -Name 'Teams and security groups' -Scope 'Graph (Read) + Project and Team (Read)' -Project $project -Script { Get-ProjectSecurity $ref $project }
     $project.WorkItems = Invoke-Collector -Name 'Work item types' -Scope 'Work Items (Read)' -Project $project -Script { Get-ProjectWorkItems $ref $project }
     $project.TeamSetup = Invoke-Collector -Name 'Team settings' -Scope 'Work Items (Read) + Project and Team (Read)' -Project $project -Script { Get-ProjectTeamSetup $ref $project }
+    $project.TeamWork  = Invoke-Collector -Name 'Team work (Analytics)' -Scope 'Analytics (Read)' -Project $project -Script { Get-ProjectTeamWork $ref $project }
     $project.Repos     = Invoke-Collector -Name 'Repos' -Scope 'Code (Read)' -Project $project -Script { Get-ProjectRepos $ref $project }
     $project.Pipelines = Invoke-Collector -Name 'Pipelines' -Scope 'Build (Read)' -Project $project -Script { Get-ProjectPipelines $ref $project }
     $project.Releases  = Invoke-Collector -Name 'Release pipelines' -Scope 'Release (Read)' -Project $project -Script { Get-ProjectReleases $ref $project }
@@ -1717,11 +1909,12 @@ function AssessProjects {
   }
 
   # Write outputs
+  $stamp = Get-Date -Format 'yyyyMMdd-HHmm'
   if (-not $OutputPath) {
     $folder = $script:ReportFolder
     if ([string]::IsNullOrWhiteSpace($folder)) { $folder = Join-Path (Split-Path $PSScriptRoot -Parent) "reports" }
     if (-not (Test-Path $folder)) { New-Item -ItemType Directory -Path $folder | Out-Null }
-    $OutputPath = Join-Path $folder ("ADO-Assessment-{0}.docx" -f (Get-Date -Format 'yyyyMMdd-HHmm'))
+    $OutputPath = Join-Path $folder "ADO-Assessment-$stamp.docx"
   }
   $options = [pscustomobject]@{
     ClientName           = $ClientName
@@ -1746,6 +1939,18 @@ function AssessProjects {
     $jsonPath = [IO.Path]::ChangeExtension($OutputPath, '.json')
     $results | ConvertTo-Json -Depth 12 | Set-Content -Path $jsonPath -Encoding UTF8
     Write-Host "Data:    $jsonPath" -ForegroundColor Green
+  }
+  if ($AnonymizedReport) {
+    # A failure here must not cost the run: the main report is already written.
+    try {
+      $anonymized = New-AnonymizedReport -Results $results -Started $started -ClientName $ClientName
+      $anonymizedPath = Join-Path (Split-Path ([IO.Path]::ChangeExtension($OutputPath, '.md'))) "ADO-Assessment-Anonymized-$stamp.md"
+      $anonymizedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($anonymizedPath)
+      [IO.File]::WriteAllText($anonymizedPath, $anonymized, [Text.UTF8Encoding]::new($false))
+      Write-Host "For AI:  $anonymizedPath (anonymized; skim it before sharing)" -ForegroundColor Green
+    } catch {
+      Write-Host "  ! Anonymized report not written: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
   }
   $errorCount = ($results | ForEach-Object { $_.Errors.Count } | Measure-Object -Sum).Sum
   if ($errorCount -gt 0) {
@@ -1826,6 +2031,7 @@ function Fmt-Length($Days) {
 }
 
 function Get-Plural([string]$Noun) {
+  if ($Noun -match '[\d)]$') { return "$Noun items" }      # an alias, such as "Custom type 2 (risk)"
   if ($Noun -match '[^aeiou]y$') { return $Noun.Substring(0, $Noun.Length - 1) + 'ies' }
   if ($Noun -match '(s|x|ch|sh)$') { return $Noun + 'es' }
   return $Noun + 's'
@@ -1888,6 +2094,67 @@ function Get-TeamWorkItemCounts($Project) {
     NoTeam = $noTeam
     Total  = $total
     Types  = @($total.Keys | Sort-Object)
+  }
+}
+
+function Fmt-Share($Part, [int]$Whole) {
+  # A percentage; empty when there is nothing to take a share of.
+  if ($null -eq $Part) { return 'n/a' }
+  if ($Whole -eq 0) { return '' }
+  return "$([int][math]::Round(100.0 * $Part / $Whole))%"
+}
+
+function Get-WipLimitKind($Limits) {
+  # Azure DevOps starts each in-progress column with a limit of 5, so all fives means untouched.
+  if ($null -eq $Limits) { return '' }
+  $set = @($Limits | Where-Object { $_ -gt 0 })
+  if ($set.Count -eq 0) { return 'none' }
+  if (@($set | Where-Object { $_ -ne 5 }).Count -eq 0) { return 'default' }
+  return 'chosen'
+}
+
+function Get-TeamWorkStyle($Row) {
+  # What the finished work suggests. Never "Scrum" or "Kanban": a tool cannot show that.
+  if ($Row.Done -lt 10) { return 'too few items to tell' }
+  $share = $Row.InSprint / $Row.Done
+  $style = if ($share -ge 0.7) { 'sprints' } elseif ($share -le 0.3) { 'continuous flow' } else { 'mixed' }
+  if ((Get-WipLimitKind $Row.WipLimits) -eq 'chosen') { $style += ', with WIP limits' }
+  return $style
+}
+
+function Get-TeamWorkLines($TeamWork) {
+  # Two tables, as lines of Markdown: how each team plans, and what it finished lately.
+  $rows = @($TeamWork.Teams)
+  '**How each team works**'
+  ''
+  '| Team | Looks like | Sprint length | Sprints with a goal | Sprints with capacity | WIP limits | In progress now |'
+  '|:--|:--|:--|:--|:--|:--|--:|'
+  foreach ($r in $rows) {
+    $lengths = @($r.SprintLengths)
+    $length = if ($lengths.Count -eq 0) { 'no recent sprints' } else { Fmt-Length $lengths[0].Days }
+    if ($lengths.Count -gt 1) { $length += " (also $((@($lengths | Select-Object -Skip 1 -First 2 | ForEach-Object { Fmt-Length $_.Days })) -join ', '))" }
+    $capacity = if ($lengths.Count -eq 0) { '' } elseif (-not $r.Capacity) { 'n/a' } else { "$($r.Capacity.Set) of $($r.Capacity.Checked)" }
+    $goals = if ($TeamWork.SprintGoals -eq 'notInstalled') { 'not installed' } elseif (-not $r.Goals) { 'n/a' } elseif ($r.Goals.Checked -eq 0) { '' }
+      else { "$($r.Goals.Set) of $($r.Goals.Checked)$(if ($r.Goals.Achieved -gt 0) { ", $($r.Goals.Achieved) marked achieved" })" }
+    $wip = switch (Get-WipLimitKind $r.WipLimits) { 'none' { 'none' } 'default' { '5 (the default)' } 'chosen' { @($r.WipLimits | Where-Object { $_ -gt 0 }) -join ', ' } default { 'n/a' } }
+    "| $(MdCell $r.Name) | $(Get-TeamWorkStyle $r) | $length | $goals | $capacity | $wip | $($r.InProgress) |"
+  }
+  ''
+  '**What each team finished in the last 90 days**'
+  ''
+  '| Team | Items done | In a sprint | Closed by sprint end | Had tasks | Estimated | Tasks done | Tasks with hours | Median cycle time |'
+  '|:--|--:|--:|--:|--:|--:|--:|--:|--:|'
+  foreach ($r in $rows) {
+    $cycle = if ($null -eq $r.CycleDays) { '' } else { ([double]$r.CycleDays).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) + ' days' }
+    "| $(MdCell $r.Name) | $($r.Done) | $(Fmt-Share $r.InSprint $r.Done) | $(Fmt-Share $r.OnTime $r.InSprint) | $(Fmt-Share $r.WithTasks $r.Done) | $(Fmt-Share $r.Estimated $r.Done) | $($r.Tasks) | $(Fmt-Share $r.TasksWithHours $r.Tasks) | $cycle |"
+  }
+  ''
+  'Items are the requirement-level backlog items (stories or their equivalent), and bugs for teams that track them with requirements. *Looks like* is a rule of thumb: 70% or more of the items done were in a sprint (sprints), 30% or less (continuous flow), or in between (mixed). A sprint is a dated iteration of six weeks or less. *Closed by sprint end* is a share of the items in a sprint; an item moved to a later sprint counts for the later one, so carried-over work is hidden. *Sprints with a goal* counts the goals saved in the Sprint Goal extension for sprints of the last 180 days; goals kept anywhere else do not show. *Sprints with capacity* covers the current sprint and the one before it. Cycle time runs from first in progress to done.'
+  ''
+  $shared = @($rows | Where-Object { $_.Shared -gt 0 })
+  if ($shared.Count -gt 0) {
+    "Some items sit in an area and a sprint that several teams share, so they count for each of them: $(($shared | ForEach-Object { "$(MdCell $_.Name) ($(Fmt-Share $_.Shared $_.Done))" }) -join ', '). Those teams cannot be told apart by these numbers."
+    ''
   }
 }
 
@@ -2011,6 +2278,27 @@ function Get-PracticeNotes($Project) {
     $text = ($parts -join '; ')
     $notes.Add("**Cadence:** " + $text.Substring(0, 1).ToUpperInvariant() + $text.Substring(1) + '.')
   }
+  # Sprint goals, from the Sprint Goal extension
+  if ($setup -and $setup.SprintGoals) {
+    $text = switch ($setup.SprintGoals) {
+      'notInstalled' { 'The Sprint Goal extension is not installed, so any goals are kept somewhere else, or not at all.' }
+      'notReadable'  { 'n/a. The token could not read whether the Sprint Goal extension is installed or what it holds.' }
+      default {
+        $sprinting = @($teams | Where-Object { $_.Goals -and $_.Goals.Checked -gt 0 })
+        $setting = @($sprinting | Where-Object { $_.Goals.Set -gt 0 })
+        $now = @($sprinting | Where-Object { $_.CurrentSprint })
+        $extension = if ($_ -eq 'disabled') { 'The Sprint Goal extension is installed but disabled' } else { 'The Sprint Goal extension is installed' }
+        if ($sprinting.Count -eq 0) { "$extension, but no team had a sprint in the last 180 days." }
+        elseif ($setting.Count -eq 0) { "$extension, but no team with recent sprints ($($sprinting.Count)) saved a goal in it in the last 180 days." }
+        else {
+          "$extension. Teams that saved a goal in the last 180 days: $($setting.Count) of the $($sprinting.Count) with sprints" +
+          $(if ($now.Count -gt 0) { "; with a goal for the sprint in progress: $(@($now | Where-Object { $_.Goals.Current }).Count) of $($now.Count)" }) + '.'
+        }
+      }
+    }
+    $notes.Add('**Sprint goals:** ' + $text)
+  }
+
   if ($wi -and @($wi.Iterations).Count -gt 0) {
     $parents = @($wi.Iterations | Where-Object { $_.Depth -gt 0 -and $_.Children -gt 0 -and $_.Days })
     # A planning increment: 8 to 18 weeks, holding sprints. Longer parents are just folders.
@@ -2071,7 +2359,7 @@ function New-AssessmentReport {
   & $add "# Azure DevOps Project Assessment"
   & $add ""
   if ($Options.ClientName) { & $add "**Client:** $(MdCell $Options.ClientName)  " }
-  & $add "**Organization:** https://dev.azure.com/$($script:Org)  "
+  if (-not $Options.Anonymized) { & $add "**Organization:** https://dev.azure.com/$($script:Org)  " }
   & $add "**Generated:** $((Get-Date).ToString('yyyy-MM-dd HH:mm')) (local)  "
   & $add "**Projects assessed:** $($Results.Count)  "
   & $add "**Mode:** read-only (GET only)"
@@ -2140,7 +2428,7 @@ function New-AssessmentReport {
       & $add "| Visibility | $(MdCell $p.Core.Visibility) |"
       & $add "| State | $(MdCell $p.Core.State) |"
       & $add "| Last activity | $(Fmt-When $p.LastActivity) |"
-      & $add "| URL | $($p.Core.Url) |"
+      if ($p.Core.Url) { & $add "| URL | $($p.Core.Url) |" }
       & $add ""
     }
 
@@ -2212,6 +2500,7 @@ function New-AssessmentReport {
       foreach ($n in $practice) { & $add "- $n" }
       & $add ""
     }
+    if ($p.TeamWork) { foreach ($l in @(Get-TeamWorkLines $p.TeamWork)) { & $add $l } }
 
     $teamCounts = Get-TeamWorkItemCounts $p
     $areaTeams = @(); if ($p.TeamSetup) { $areaTeams = @($p.TeamSetup.Teams | Where-Object { $_.AreaField -eq 'System.AreaPath' }) }
@@ -2396,7 +2685,7 @@ function New-AssessmentReport {
       & $add "### Work item types ($($p.WorkItems.TypeCount))"
       & $add ""
       $hasCounts = $null -ne $p.WorkItems.Total
-      & $add "| Type | $(if ($hasCounts) { 'Count | ' })Reference name |"
+      & $add "| Type | $(if ($hasCounts) { 'Count | ' })$(if ($Options.Anonymized) { 'Origin' } else { 'Reference name' }) |"
       & $add "|:--|$(if ($hasCounts) { '--:|' }):--|"
       foreach ($t in $p.WorkItems.Types) {
         $tname = MdCell $t.Name
@@ -2405,7 +2694,7 @@ function New-AssessmentReport {
       }
       & $add ""
       $described = @($p.WorkItems.Types | Where-Object { $_.Reference })
-      if ($described.Count -gt 0) {
+      if ($described.Count -gt 0 -and -not $Options.Anonymized) {
         & $add "What each type is for, from its description in the process:"
         & $add ""
         foreach ($t in $described) {
@@ -2639,6 +2928,466 @@ function New-AssessmentReport {
   & $add ""
   & $add "_Started $($Started.ToString('yyyy-MM-dd HH:mm:ss')), collected in $([int]$elapsed.TotalSeconds) seconds using read-only REST calls. Generated by AssessADO.ps1._"
   return $sb.ToString()
+}
+
+# =============================================================================
+# Anonymized report: the same report with every client name replaced, for an AI to read
+# =============================================================================
+
+function Get-AliasHint([string]$Name) {
+  <#
+  .SYNOPSIS
+    A generic word for what a name is about ("testing" for "QA Crew"), or empty. The hints come
+    only from this list, never from the name itself. The first match wins.
+  #>
+  $hints = @(
+    @('post formal', 'post ?formal'), @('dry run', 'dry ?run'), @('stabilization', 'stabili[sz]ation|hardening'), @('formal', 'formal'),
+    @('regression', 'regression'), @('smoke', 'smoke'), @('acceptance', 'uat|acceptance'), @('performance', 'performance|load'),
+    @('verification', 'verification'), @('validation', 'validation'),
+    @('automation', 'automation|automated'), @('testing', 'tests?|testing|testers?|qa|quality'),
+    @('compliance', 'compliance|regulatory|audit'), @('security', 'security|infosec'), @('risk', 'risks?'),
+    @('requirements', 'requirements?'), @('documentation', 'docs?|documents?|documentation'),
+    @('devops', 'dev ?ops'), @('architecture', 'architects?|architecture'), @('discovery', 'discovery|research'),
+    @('design', 'design|ux'), @('support', 'support|help ?desk'), @('maintenance', 'maintenance|sustaining'),
+    @('operations', 'operations|ops|infrastructure|infra'), @('data', 'data|analytics|reporting'), @('training', 'training'),
+    @('integration', 'integrations?'), @('migration', 'migrations?'), @('review', 'reviews?|reviewing'), @('approval', 'approvals?|approvers?|approved'),
+    @('blocked', 'blocked|on hold|waiting'), @('ready', 'ready'), @('contractors', 'contractors?|vendors?|offshore|contingent'),
+    @('administrators', 'admins?|administrators?'), @('example', 'examples?|samples?|demo|dummy|sandbox'),
+    @('legacy', 'legacy|old|archived?|deprecated|obsolete'), @('hotfix', 'hot ?fix(es)?|patch'), @('nightly', 'nightly'),
+    @('production', 'prod|production'), @('staging', 'staging|stage|preprod'), @('development', 'dev|development|developers?'),
+    @('mobile', 'mobile|ios|android'), @('component', 'components?'), @('release', 'releases?|deploy|deployment')
+  )
+  # Split TestingTeam and web-ci_prod into words first.
+  $words = ($Name -creplace '([a-z0-9])([A-Z])', '$1 $2') -replace '[^\p{L}\p{N}]+', ' '
+  foreach ($h in $hints) { if ($words -match "\b($($h[1]))\b") { return $h[0] } }
+  return ''
+}
+
+function Get-NameAlias($Book, [string]$Kind, [string]$Name, [string]$Key) {
+  <#
+  .SYNOPSIS
+    The alias for a name: its kind, a number, and a hint, such as "Team 4 (testing)". The same
+    name always gets the same alias. Key tells apart equal names, such as teams of two projects.
+  #>
+  if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
+  if (-not $Key) { $Key = $Name }
+  [void]$Book.Names.Add($Name)
+  if (-not $Book.Maps.ContainsKey($Kind)) { $Book.Maps[$Kind] = @{} }
+  $map = $Book.Maps[$Kind]
+  if (-not $map.ContainsKey($Key)) {
+    $hint = if ($Kind -eq 'Person') { '' } else { Get-AliasHint $Name }
+    if ($hint -and $Kind -match $hint) { $hint = '' }      # "Release pipeline 1 (release)" says nothing more
+    $map[$Key] = "$Kind $($map.Count + 1)" + $(if ($hint) { " ($hint)" })
+  }
+  return $map[$Key]
+}
+
+function Get-PathAlias($Book, [string]$Kind, [string]$Path, [string]$ProjectName) {
+  # An area or iteration path with each level replaced, so the shape of the tree stays visible.
+  if (-not $Path) { return '' }
+  $parts = $Path -split '\\'
+  $out = for ($i = 0; $i -lt $parts.Count; $i++) {
+    if ($i -eq 0 -and $parts[0] -ieq $ProjectName) { Get-NameAlias $Book 'Project' $ProjectName }
+    else { Get-NameAlias $Book $Kind $parts[$i] ($parts[0..$i] -join '\') }
+  }
+  return ($out -join '\')
+}
+
+function Select-Known([string]$Value, [string[]]$Known, [string]$Other = 'other') {
+  # A value Azure DevOps defines, from the list given. Anything else becomes $Other.
+  if (-not $Value) { return '' }
+  foreach ($k in $Known) { if ($k -ieq $Value) { return $k } }
+  return $Other
+}
+
+function Get-StandardTypeNames {
+  # The work item types that come with the Basic, Agile, Scrum, and CMMI processes.
+  return @('Epic', 'Feature', 'User Story', 'Product Backlog Item', 'Requirement', 'Bug', 'Task', 'Issue', 'Impediment', 'Risk', 'Review',
+    'Change Request', 'Test Case', 'Test Plan', 'Test Suite', 'Shared Steps', 'Shared Parameter', 'Code Review Request',
+    'Code Review Response', 'Feedback Request', 'Feedback Response')
+}
+
+function ConvertTo-AnonymizedProject($Project, $Book) {
+  <#
+  .SYNOPSIS
+    A copy of one project's results that is safe to share. It is built field by field: only what
+    is named here is copied, so a field added to a collector later stays out until it is added
+    here too. Names go through Get-NameAlias, and Azure DevOps' own terms through Select-Known.
+  #>
+  $p = $Project
+  $name = $p.Name
+  $known = Get-StandardTypeNames
+  $levelNames = @('Epics', 'Features', 'Stories', 'Backlog items', 'Requirements', 'Tasks', 'Issues')
+  $results = @('succeeded', 'partiallySucceeded', 'failed', 'canceled', 'inProgress', 'notStarted', 'notDeployed', 'completed', 'none')
+  $builtInGroups = @('Build Administrators', 'Contributors', 'Deployment Group Administrators', 'Endpoint Administrators', 'Endpoint Creators',
+    'Project Administrators', 'Project Valid Users', 'Readers', 'Release Administrators')
+  $roles = @('Project Administrators', 'Build Administrators', 'Release Administrators', 'Contributors', 'Readers', 'Project Valid Users', 'None of Admin, Contributor, Reader')
+  $accessLevels = @('Basic', 'Basic + Test Plans', 'Stakeholder', 'Visual Studio Subscriber', 'Visual Studio Enterprise', 'Visual Studio Professional',
+    'Visual Studio Test Professional', 'Visual Studio Enterprise subscription', 'Visual Studio Professional subscription',
+    'Visual Studio Test Professional subscription', 'MSDN Platforms', 'GitHub Enterprise', 'Early Adopter', '(no license found)')
+  $kinds = @('User', 'User (MSA)', 'User (invite pending)', 'Service principal', 'Service account', 'Other')
+
+  $type = { param($n) if ($known -contains $n) { Select-Known $n $known } else { Get-NameAlias $Book 'Custom type' $n } }
+  $level = { param($n) if ($levelNames -contains $n) { Select-Known $n $levelNames } else { Get-NameAlias $Book 'Custom backlog level' $n } }
+  $team = { param($n) Get-NameAlias $Book 'Team' $n "$name|$n" }
+  $group = { param($n) if ($builtInGroups -contains $n) { Select-Known $n $builtInGroups } else { Get-NameAlias $Book 'Group' $n } }
+  $process = {
+    param($n)
+    $standard = @('Basic', 'Agile', 'Scrum', 'CMMI')
+    if ($standard -contains $n) { Select-Known $n $standard } else { Get-NameAlias $Book 'Custom process' $n }
+  }
+  $repo = {
+    param($n)
+    if ($n -like '$/*') { return '$/' + (Get-NameAlias $Book 'Project' $name) }
+    Get-NameAlias $Book 'Repository' $n "$name|$n"
+  }
+  $tally = {
+    # Counts by a known term, adding up the ones that become the same term.
+    param($Counts, $KnownTerms)
+    $sum = [ordered]@{}
+    foreach ($c in @($Counts.PSObject.Properties)) { $k = Select-Known $c.Name $KnownTerms 'Other'; $sum[$k] = [int]$sum[$k] + [int]$c.Value }
+    [pscustomobject]$sum
+  }
+  $recent = { param($r) [pscustomobject]@{ Last30 = $r.Last30; Last90 = $r.Last90; Last365 = $r.Last365 } }
+
+  $a = [pscustomobject]@{
+    Name = (Get-NameAlias $Book 'Project' $name); Id = $null
+    Core = $null; Security = $null; WorkItems = $null; Repos = $null; Pipelines = $null; Releases = $null
+    Feeds = $null; Tests = $null; TeamSetup = $null; TeamWork = $null; Extras = $null; Activity = @(); LastActivity = $p.LastActivity
+    Errors = New-Object System.Collections.Generic.List[string]
+  }
+
+  if ($p.Core) {
+    $a.Core = [pscustomobject]@{
+      Description   = $(if ([string]::IsNullOrWhiteSpace($p.Core.Description)) { '' } else { '_The project has a description, removed here._' })
+      State         = (Select-Known $p.Core.State @('Active', 'Being created', 'New, not yet fully created', 'Being deleted', 'Deleted', 'Unchanged'))
+      Visibility    = (Select-Known $p.Core.Visibility @('private', 'public', 'organization'))
+      Process       = (& $process $p.Core.Process)
+      ProcessParent = (& $process $p.Core.ProcessParent)
+      SourceControl = (Select-Known $p.Core.SourceControl @('Git', 'Tfvc'))
+    }
+  }
+
+  if ($p.Security) {
+    $s = $p.Security
+    foreach ($u in @($s.People)) { foreach ($n in $u.DisplayName, $u.Email) { if ($n) { [void]$Book.Names.Add([string]$n) } } }
+    $c = $s.Counts
+    $a.Security = [pscustomobject]@{
+      Groups = @($s.Groups | Where-Object { $_ } | ForEach-Object {
+          [pscustomobject]@{
+            Name = $(if ($_.IsTeam) { & $team $_.Name } else { & $group $_.Name }); IsTeam = [bool]$_.IsTeam
+            People = $_.People; NestedGroups = $_.NestedGroups; Unexpanded = @($_.Unexpanded | ForEach-Object { & $group $_ })
+          } })
+      OmittedServiceGroups = $s.OmittedServiceGroups
+      Teams = @($s.Teams | Where-Object { $_ } | ForEach-Object {
+          [pscustomobject]@{
+            Name = (& $team $_.Name); IsDefault = [bool]$_.IsDefault; People = $_.People; Contributors = $_.Contributors
+            Readers = $_.Readers; ProjectAdmins = $_.ProjectAdmins
+            TeamAdmins = @($_.TeamAdmins | ForEach-Object { Get-NameAlias $Book 'Person' $_ })
+            NestedGroups = @(); Unexpanded = @(); Members = @()
+          } })
+      People  = @()
+      Summary = [pscustomobject]@{
+        ByKind        = (& $tally $s.Summary.ByKind $kinds)
+        ByRole        = @($s.Summary.ByRole | ForEach-Object { [pscustomobject]@{ Role = (Select-Known $_.Role $roles); People = $_.People } })
+        ByAccessLevel = (& $tally $s.Summary.ByAccessLevel $accessLevels)
+      }
+      Counts  = [pscustomobject]@{ People = $c.People; ProjectAdmins = $c.ProjectAdmins; Contributors = $c.Contributors; Readers = $c.Readers; Teams = $c.Teams }
+    }
+  }
+
+  if ($p.WorkItems) {
+    $w = $p.WorkItems
+    $node = {
+      param($Kind, $n)
+      [pscustomobject]@{
+        Path = (Get-PathAlias $Book $Kind $n.Path $name); Depth = $n.Depth; Start = $n.Start; Finish = $n.Finish
+        Days = $n.Days; Children = $n.Children; SameDatesAsChildren = $n.SameDatesAsChildren
+      }
+    }
+    # $null means the counts could not be read, which is not the same as none.
+    $byArea = $null; $byParent = $null
+    if ($null -ne $w.ByArea) { $byArea = @($w.ByArea | ForEach-Object { [pscustomobject]@{ Area = (Get-PathAlias $Book 'Area' $_.Area $name); Type = (& $type $_.Type); Count = $_.Count } }) }
+    if ($null -ne $w.ByParent) { $byParent = @($w.ByParent | ForEach-Object { [pscustomobject]@{ Type = (& $type $_.Type); ParentType = (& $type $_.ParentType); Count = $_.Count } }) }
+    $a.WorkItems = [pscustomobject]@{
+      Types = @($w.Types | Where-Object { $_ } | ForEach-Object {
+          [pscustomobject]@{
+            Name = (& $type $_.Name); Reference = $(if ($_.Reference -like 'Microsoft.*') { 'standard' } elseif ($_.Reference) { 'custom' } else { '' })
+            IsDisabled = [bool]$_.IsDisabled; Description = ''; Count = $_.Count
+          } })
+      TypeCount = $w.TypeCount; Total = $w.Total; LastChanged = $w.LastChanged; LastChangedItem = $null
+      AreaPaths = $w.AreaPaths; IterationPaths = $w.IterationPaths
+      Areas = @($w.Areas | Where-Object { $_ } | ForEach-Object { & $node 'Area' $_ })
+      Iterations = @($w.Iterations | Where-Object { $_ } | ForEach-Object { & $node 'Iteration' $_ })
+      ByArea = $byArea; ByParent = $byParent
+    }
+  }
+
+  if ($p.TeamSetup) {
+    $sprint = { param($i) [pscustomobject]@{ Path = (Get-PathAlias $Book 'Iteration' $i.Path $name); Start = $i.Start; Finish = $i.Finish; Days = $i.Days } }
+    $a.TeamSetup = [pscustomobject]@{
+      Teams = @($p.TeamSetup.Teams | Where-Object { $_ } | ForEach-Object {
+          $t = $_
+          $board = $null
+          if ($t.Board) {
+            $board = [pscustomobject]@{
+              Name = (& $level $t.Board.Name); Columns = @()
+              CustomColumns = @($t.Board.CustomColumns | ForEach-Object { Get-NameAlias $Book 'Column' $_ })
+            }
+          }
+          [pscustomobject]@{
+            Name = (& $team $t.Name); IsDefault = [bool]$t.IsDefault
+            AreaField = (Select-Known $t.AreaField @('System.AreaPath'))
+            Areas = @($t.Areas | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Path = (Get-PathAlias $Book 'Area' $_.Path $name); IncludeChildren = [bool]$_.IncludeChildren } })
+            BugsBehavior = (Select-Known $t.BugsBehavior @('asRequirements', 'asTasks', 'off'))
+            Iterations = @($t.Iterations | Where-Object { $_ } | ForEach-Object { & $sprint $_ })
+            CurrentSprint = $(if ($t.CurrentSprint) { & $sprint $t.CurrentSprint })
+            Goals = $(if ($t.Goals) { [pscustomobject]@{ Checked = $t.Goals.Checked; Set = $t.Goals.Set; Achieved = $t.Goals.Achieved; Current = [bool]$t.Goals.Current } })
+            Board = $board
+          } })
+      SprintGoals = (Select-Known $p.TeamSetup.SprintGoals @('installed', 'disabled', 'notInstalled', 'notReadable'))
+      BacklogLevels = @($p.TeamSetup.BacklogLevels | Where-Object { $_ } | ForEach-Object {
+          [pscustomobject]@{
+            Id = $(if ($_.Id -like 'Microsoft.*') { 'Microsoft.Category' } else { 'Custom' }); Name = (& $level $_.Name); Rank = $_.Rank
+            Kind = (Select-Known $_.Kind @('portfolio', 'requirement', 'task')); Types = @($_.Types | ForEach-Object { & $type $_ })
+            Visible = $_.Visible; VisibleTeams = $_.VisibleTeams
+          } })
+    }
+  }
+
+  if ($p.TeamWork) {
+    $a.TeamWork = [pscustomobject]@{
+      SprintGoals = (Select-Known $p.TeamWork.SprintGoals @('installed', 'disabled', 'notInstalled', 'notReadable'))
+      Teams = @($p.TeamWork.Teams | Where-Object { $_ } | ForEach-Object {
+          [pscustomobject]@{
+            Name = (& $team $_.Name); SprintLengths = @($_.SprintLengths | ForEach-Object { [pscustomobject]@{ Days = $_.Days; Count = $_.Count } })
+            Capacity = $(if ($_.Capacity) { [pscustomobject]@{ Set = $_.Capacity.Set; Checked = $_.Capacity.Checked } })
+            Goals = $(if ($_.Goals) { [pscustomobject]@{ Checked = $_.Goals.Checked; Set = $_.Goals.Set; Achieved = $_.Goals.Achieved; Current = [bool]$_.Goals.Current } })
+            WipLimits = $(if ($null -ne $_.WipLimits) { , @($_.WipLimits | ForEach-Object { [int]$_ }) })
+            Done = $_.Done; InSprint = $_.InSprint; OnTime = $_.OnTime; WithTasks = $_.WithTasks; Estimated = $_.Estimated
+            Tasks = $_.Tasks; TasksWithHours = $_.TasksWithHours; CycleDays = $_.CycleDays; InProgress = $_.InProgress; Shared = $_.Shared
+          } })
+    }
+  }
+
+  if ($p.Repos) {
+    $r = $p.Repos
+    $a.Repos = [pscustomobject]@{
+      Repos = @($r.Repos | Where-Object { $_ } | ForEach-Object {
+          [pscustomobject]@{
+            Name = (& $repo $_.Name); Type = (Select-Known $_.Type @('Git', 'TFVC'))
+            DefaultBranch = (Select-Known $_.DefaultBranch @('main', 'master', 'develop', 'dev', 'trunk') 'another name')
+            SizeMB = $_.SizeMB; Branches = $_.Branches; LastPush = $_.LastPush; LastPushBy = (Get-NameAlias $Book 'Person' $_.LastPushBy)
+            Changeset = $_.Changeset; IsDisabled = [bool]$_.IsDisabled; IsEmpty = [bool]$_.IsEmpty
+          } })
+      Count = $r.Count; GitCount = $r.GitCount; TfvcCount = $r.TfvcCount; Disabled = $r.Disabled; Empty = $r.Empty; TotalSizeMB = $r.TotalSizeMB
+      LastPush = $r.LastPush; LastPushRepo = $(if ($r.LastPushRepo) { & $repo $r.LastPushRepo }); LastPushBy = (Get-NameAlias $Book 'Person' $r.LastPushBy)
+      HasTfvc = $r.HasTfvc
+    }
+  }
+
+  if ($p.Pipelines) {
+    $b = $p.Pipelines
+    $a.Pipelines = [pscustomobject]@{
+      Pipelines = @(); Count = $b.Count; Yaml = $b.Yaml; Classic = $b.Classic; Enabled = $b.Enabled; Paused = $b.Paused
+      DisabledOnly = $b.DisabledOnly; Disabled = $b.Disabled; NeverRun = $b.NeverRun; RunRecently = (& $recent $b.RunRecently)
+      LastResults = (& $tally $b.LastResults $results); LastRun = $b.LastRun
+      LastRunName = (Get-NameAlias $Book 'Pipeline' $b.LastRunName "$name|$($b.LastRunName)"); LastRunResult = (Select-Known $b.LastRunResult $results)
+    }
+  }
+
+  if ($p.Releases) {
+    $rl = $p.Releases
+    $definition = { param($n) Get-NameAlias $Book 'Release pipeline' $n "$name|$n" }
+    $deployment = $null
+    if ($rl.LastDeployment) {
+      $d = $rl.LastDeployment
+      $deployment = [pscustomobject]@{
+        Date = $d.Date; Definition = (& $definition $d.Definition); Release = (Get-NameAlias $Book 'Release' $d.Release "$name|$($d.Release)")
+        Environment = (Get-NameAlias $Book 'Environment' $d.Environment); Status = (Select-Known $d.Status $results)
+      }
+    }
+    $a.Releases = [pscustomobject]@{
+      Definitions = @(); Count = $rl.Count; Disabled = $rl.Disabled; NeverReleased = $rl.NeverReleased; ReleasedRecently = (& $recent $rl.ReleasedRecently)
+      LastRelease = $rl.LastRelease; LastReleaseName = (Get-NameAlias $Book 'Release' $rl.LastReleaseName "$name|$($rl.LastReleaseName)")
+      LastReleaseDefinition = (& $definition $rl.LastReleaseDefinition); LastDeployment = $deployment
+    }
+  }
+
+  if ($p.Feeds) {
+    $f = $p.Feeds
+    $publicSources = @('npmjs', 'NuGet Gallery', 'nuget.org', 'PyPI', 'Maven Central', 'PowerShell Gallery', 'crates.io', 'Gradle Plugins', 'Google Maven Repository', 'JitPack')
+    $feeds = @($f.Feeds | Where-Object { $_ } | ForEach-Object {
+        [pscustomobject]@{
+          # The organization's feeds appear in every project, under one alias.
+          Name = (Get-NameAlias $Book 'Feed' $_.Name $(if ($_.Scope -eq 'Organization') { "|$($_.Name)" } else { "$name|$($_.Name)" }))
+          Scope = (Select-Known $_.Scope @('Organization', 'Project')); Packages = $_.Packages
+          Protocols = @($_.Protocols | ForEach-Object { Select-Known $_ @('npm', 'NuGet', 'Maven', 'PyPI', 'UPack', 'Cargo') })
+          UpstreamEnabled = [bool]$_.UpstreamEnabled
+          UpstreamSources = @($_.UpstreamSources | ForEach-Object { if ($publicSources -contains $_) { Select-Known $_ $publicSources } else { Get-NameAlias $Book 'Upstream' $_ } })
+          LastPublished = $_.LastPublished; LastPackage = $null
+          Retention = $(if ($_.Retention) { [pscustomobject]@{ VersionsKept = $_.Retention.VersionsKept } })
+        } })
+    $latest = $feeds | Where-Object { $_.LastPublished } | Sort-Object { [datetime]$_.LastPublished } -Descending | Select-Object -First 1
+    $a.Feeds = [pscustomobject]@{
+      Feeds = $feeds; Count = $f.Count; ProjectFeeds = $f.ProjectFeeds; OrgFeeds = $f.OrgFeeds; Packages = $f.Packages
+      LastPublished = $f.LastPublished; LastPublishedIn = $(if ($latest) { "in $($latest.Name)" })
+    }
+  }
+
+  if ($p.Tests) {
+    $t = $p.Tests
+    $runs = $null
+    if ($t.Runs) {
+      $runs = [pscustomobject]@{
+        Total = $t.Runs.Total; Last90 = $t.Runs.Last90; LastRun = $t.Runs.LastRun; LastTitle = (Get-NameAlias $Book 'Test run' $t.Runs.LastTitle)
+        LastTests = $t.Runs.LastTests; LastPassed = $t.Runs.LastPassed
+      }
+    }
+    $a.Tests = [pscustomobject]@{
+      # Two plans can share a name, so each is told apart by its place in the list.
+      Plans = @($i = 0; foreach ($pl in @($t.Plans | Where-Object { $_ })) {
+          $i++
+          [pscustomobject]@{
+            Name = (Get-NameAlias $Book 'Test plan' $pl.Name "$name|$i"); State = (Select-Known $pl.State @('Active', 'Inactive'))
+            Start = $pl.Start; End = $pl.End; Updated = $pl.Updated; Suites = $pl.Suites; TestCases = $pl.TestCases
+          } })
+      Count = $t.Count; Active = $t.Active; Suites = $t.Suites; TestCases = $t.TestCases; Runs = $runs
+    }
+  }
+
+  if ($p.Extras) {
+    $x = $p.Extras
+    # $null means not readable; an empty list means none.
+    $wikis = $null; $connections = $null; $queues = $null
+    if ($null -ne $x.Wikis) { $wikis = @($x.Wikis | ForEach-Object { [pscustomobject]@{ Name = (Get-NameAlias $Book 'Wiki' $_.Name "$name|$($_.Name)"); Type = (Select-Known $_.Type @('projectWiki', 'codeWiki')) } }) }
+    if ($null -ne $x.ServiceConnections) {
+      $endpointTypes = @('azurerm', 'azure', 'github', 'githubenterprise', 'git', 'generic', 'dockerregistry', 'kubernetes', 'externalnugetfeed', 'externalnpmregistry',
+        'externalpythondownloadfeed', 'externalpythonuploadfeed', 'externalmavenrepository', 'ssh', 'servicefabric', 'aws', 'sonarqube', 'sonarcloud', 'jenkins',
+        'bitbucket', 'subversion', 'externaltfs', 'incomingwebhook', 'jira')
+      $connections = @($x.ServiceConnections | ForEach-Object {
+          [pscustomobject]@{ Name = (Get-NameAlias $Book 'Service connection' $_.Name "$name|$($_.Name)"); Type = (Select-Known $_.Type $endpointTypes); IsShared = [bool]$_.IsShared } })
+    }
+    if ($null -ne $x.AgentQueues) {
+      $queues = @($x.AgentQueues | ForEach-Object {
+          [pscustomobject]@{ Name = $(if ($_.Name -in 'Azure Pipelines', 'Default') { Select-Known $_.Name @('Azure Pipelines', 'Default') } else { Get-NameAlias $Book 'Agent pool' $_.Name }); IsHosted = [bool]$_.IsHosted } })
+    }
+    $a.Extras = [pscustomobject]@{ Wikis = $wikis; ServiceConnections = $connections; AgentQueues = $queues }
+  }
+
+  # Warnings quote names and the server, so only which area and the HTTP status are kept.
+  $areas = @('Project details', 'Teams and security groups', 'Work item types', 'Work item counts (Analytics)', 'Team settings', 'Team work (Analytics)', 'Repos', 'Pipelines',
+    'Release pipelines', 'Artifact feeds', 'Test plans', 'Test runs (Analytics)', 'Wikis', 'Service connections', 'Agent pools', 'Area/iteration paths',
+    'Backlog levels', 'TFVC changesets', 'Release deployments')
+  $warnings = @($p.Errors | ForEach-Object {
+      $status = if ($_ -match 'HTTP (\d{3})') { " (HTTP $($Matches[1]))" } else { '' }
+      "$(Select-Known (($_ -split ':')[0]) $areas 'A detail of one item'): could not be read in full$status."
+    })
+  foreach ($g in ($warnings | Group-Object)) { $a.Errors.Add($g.Name + $(if ($g.Count -gt 1) { " This happened $($g.Count) times." })) }
+
+  $a.Activity = @(Get-ProjectActivity $a)
+  return $a
+}
+
+function Find-AnonymizedLeak([string]$Text, [string[]]$Names) {
+  <#
+  .SYNOPSIS
+    Anything in the anonymized report that could have come from the client. Two checks:
+    every word must be one this script writes itself (a number is fine), and no real name of
+    several words may appear, even one made only of words the script uses. Returns what it found.
+  #>
+  $writers = 'New-AssessmentReport', 'Get-PracticeNotes', 'Get-TeamWorkLines', 'Get-TeamWorkStyle', 'Fmt-Share', 'Get-ProjectActivity', 'New-AnonymizedReport', 'ConvertTo-AnonymizedProject',
+    'Get-AliasHint', 'Get-StandardTypeNames', 'Get-AnonymizedPrompt', 'Fmt-Num', 'Fmt-Age', 'Fmt-Length', 'Get-Plural', 'Add-Article', 'Join-Names'
+  $source = ($writers | ForEach-Object { (Get-Command -Name $_ -CommandType Function).Definition }) -join "`n"
+  $source += "`n" + ((Get-StandardTypeNames | ForEach-Object { Get-Plural $_ }) -join "`n")
+  $wordPattern = '[\p{L}\p{N}]+'
+  $ours = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  foreach ($m in [regex]::Matches($source, $wordPattern)) { [void]$ours.Add($m.Value); [void]$ours.Add($m.Value + 's') }
+
+  $found = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  foreach ($m in [regex]::Matches($Text, $wordPattern)) {
+    if ($m.Value -match '\p{L}' -and -not $ours.Contains($m.Value)) { [void]$found.Add($m.Value) }
+  }
+
+  # Names with a number are skipped here: a real "Team 4" cannot be told from an alias, and says nothing.
+  $flatText = $Text -replace '\s+', ' '
+  $flatSource = $source -replace '\s+', ' '
+  $ignoreCase = [StringComparison]::OrdinalIgnoreCase
+  foreach ($n in $Names) {
+    $flat = ([string]$n -replace '\s+', ' ').Trim()
+    if ($flat -match '\d' -or [regex]::Matches($flat, $wordPattern).Count -lt 2) { continue }
+    if ($flatText.IndexOf($flat, $ignoreCase) -lt 0 -or $flatSource.IndexOf($flat, $ignoreCase) -ge 0) { continue }
+    if ($flatText -match "(?<![\p{L}\p{N}])$([regex]::Escape($flat))(?![\p{L}\p{N}])") { [void]$found.Add($flat) }
+  }
+  return @($found)
+}
+
+function Get-AnonymizedPrompt {
+  # What the AI is asked to do with the report. This repository is public: keep it generic.
+  return @'
+# Azure DevOps assessment, anonymized, for an AI opinion
+
+## Instructions
+
+You are an experienced agile and DevOps coach. The report below describes how one organization uses Azure DevOps. Give me your candid, opinionated assessment of how its teams are working. I will use it to prepare for conversations with them.
+
+**How to read the report**
+
+- Names were replaced with aliases such as "Team 4" or "Project 1\Area 3". The same alias always means the same thing. Do not guess who the organization is.
+- A word in parentheses after an alias, as in "Team 4 (testing)", is a generic hint taken from the real name. No hint means only that the name matched nothing on a short list of generic words.
+- "Custom" marks a process, work item type, or backlog level the organization added or renamed. Other names are standard Azure DevOps terms.
+- Counts, dates, and settings are real. "n/a" means it could not be read, not that there is none.
+- When teams own the same area path, its work items count for each of them, so team totals can add up to more than the project.
+- Test cases in suites count once per suite, so they can far exceed the test case work items.
+- "How each team works" and "What each team finished in the last 90 days" are the best evidence of each team's way of working. "Looks like" is only a rule of thumb: check it against the other columns and disagree with it when they do.
+
+**What to write**
+
+1. An opening paragraph, with no heading: what kind of environment this is, how old and how large it seems, and which parts of Azure DevOps are in real use and which are not. Point out contradictions, such as recent builds with no recent code changes.
+2. **How the teams are working**: about six bullets, each starting with a short bold label. Consider cadence, how teams are modeled (areas or iterations), team membership, the release and test model, the mix of work item types, and how well the backlog hierarchy is used.
+3. **How each team works**: a table with one row per team: the team, how it seems to work, sprint length, whether it breaks work into tasks, whether it estimates, the main evidence, and your confidence (high, medium, or low). Choose from Scrum-like, Kanban-like, a mix of both, sprints in name only, or cannot tell. Then say in a few sentences what stands out across teams.
+   - Scrum-like: a steady sprint length, most items in a sprint and closed by its end, and often a goal for each sprint, capacity, estimates, or tasks.
+   - Kanban-like: few items in a sprint, chosen WIP limits, board columns that follow the team's own workflow, and a short cycle time. Working without sprints is not enough by itself.
+   - Sprints in name only: sprints are selected, but few items are in one, or many close after it ends.
+   - The report cannot show events such as Sprint Planning, Reviews, or Retrospectives. It shows whether a sprint has a goal only when the goal was saved in the Sprint Goal extension, and never what the goal says. Say what to ask the team to be sure.
+4. **Concerns**: a numbered list of about six, most important first, each starting with a bold label. Consider whether work is done every Sprint or only per release, specialty teams and team size, pipeline sprawl, unused configuration, access hygiene, and inconsistent practices between teams.
+5. **Improvement ideas**: about five bullets, each starting with a bold action, saying what it would fix. Prefer removing and simplifying over adding.
+6. A closing note on what is inferred from the tool alone and should be confirmed in conversation.
+
+**How to write it**
+
+- Support every point with numbers from the report. Look for what the numbers mean together rather than repeating the tables.
+- Take positions. Where the Scrum Guide or Nexus is relevant, say what it says and how this compares, but do not assume every team uses Scrum.
+- Mark guesses as guesses. The tool shows how work is recorded, not how people actually work.
+- Be brief and plain. If something looks healthy, say so.
+
+The report starts here.
+
+---
+
+'@
+}
+
+function New-AnonymizedReport {
+  <#
+  .SYNOPSIS
+    The report with the client's names replaced by aliases, after instructions for an AI. Lists
+    of people and pipelines are always left as summaries. Throws, naming what it found, if
+    anything that could be the client's is still in the text.
+  #>
+  param($Results, [datetime]$Started, [string]$ClientName)
+
+  $book = @{ Maps = @{}; Names = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)) }
+  foreach ($n in $ClientName, $script:Org) { if ($n) { [void]$book.Names.Add($n) } }
+  # Number the projects in report order before anything else refers to one.
+  foreach ($p in $Results) { [void](Get-NameAlias $book 'Project' $p.Name) }
+  $anonymous = @($Results | ForEach-Object { ConvertTo-AnonymizedProject $_ $book })
+  $options = [pscustomobject]@{ Anonymized = $true }
+  $text = (Get-AnonymizedPrompt) + (New-AssessmentReport -Results $anonymous -Missing $null -Started $Started -Options $options)
+
+  $leaks = @(Find-AnonymizedLeak -Text $text -Names @($book.Names))
+  if ($leaks.Count -gt 0) { throw "the text still held what may be real names: $(Join-Names $leaks 10)" }
+  return $text
 }
 
 # =============================================================================

@@ -142,6 +142,22 @@ $script:FakeProjects = @{
       @{ WorkItemType = 'Bug'; Count = 30 },
       @{ WorkItemType = 'Risk'; Count = 2 }
     )
+    # Twelve items done lately in the team's area: nine in sprint S1, one of them closed late; six
+    # with a task. Then ones that must not count: too old, in no team's area, or not done.
+    RecentWork = @(
+      1..12 | ForEach-Object {
+        @{ WorkItemId = $_; WorkItemType = 'Product Backlog Item'; StateCategory = 'Completed'; CycleTimeDays = $_
+          CompletedDate = (Get-FakeDay $(if ($_ -eq 9) { -1 } else { -6 })); Effort = $(if ($_ -le 9) { 3 } else { $null })
+          Area = @{ AreaPath = 'Portfolio\A' }; Iteration = @{ IterationPath = $(if ($_ -le 9) { 'Portfolio\R1\S1' } else { 'Portfolio' }) } }
+      }
+      1..6 | ForEach-Object {
+        @{ WorkItemId = 100 + $_; WorkItemType = 'Task'; ParentWorkItemId = $_; StateCategory = 'Completed'; CompletedDate = (Get-FakeDay -7)
+          CompletedWork = $(if ($_ -le 3) { 4 } else { $null }); Area = @{ AreaPath = 'Portfolio\A' }; Iteration = @{ IterationPath = 'Portfolio\R1\S1' } }
+      }
+      @{ WorkItemId = 201; WorkItemType = 'Bug'; StateCategory = 'Completed'; CompletedDate = (Get-FakeDay -120); Area = @{ AreaPath = 'Portfolio\A' }; Iteration = @{ IterationPath = 'Portfolio' } }
+      @{ WorkItemId = 202; WorkItemType = 'Bug'; StateCategory = 'Completed'; CompletedDate = (Get-FakeDay -6); Area = @{ AreaPath = 'Portfolio\B' }; Iteration = @{ IterationPath = 'Portfolio' } }
+      @{ WorkItemId = 203; WorkItemType = 'Bug'; StateCategory = 'InProgress'; Area = @{ AreaPath = 'Portfolio\A' }; Iteration = @{ IterationPath = 'Portfolio\R1\S2' } }
+    )
     # 3 area paths (root + 2), 4 iteration paths (root + a 10-week release + two 2-week sprints)
     Nodes = @(
       @{ structureType = 'area'; name = 'Portfolio'; children = @(@{ name = 'A' }, @{ name = 'B' }) },
@@ -160,12 +176,17 @@ $script:FakeProjects = @{
         Settings    = @{ bugsBehavior = 'asRequirements'; backlogVisibilities = @{ 'Microsoft.EpicCategory' = $true; 'Microsoft.RequirementCategory' = $true } }
         FieldValues = @{ field = @{ referenceName = 'System.AreaPath' }; defaultValue = 'Portfolio\A'; values = @(@{ value = 'Portfolio\A'; includeChildren = $true }) }
         Iterations  = @(
-          @{ path = 'Portfolio\R1\S1'; attributes = @{ startDate = (Get-FakeDay -17); finishDate = (Get-FakeDay -4); timeFrame = 'past' } },
-          @{ path = 'Portfolio\R1\S2'; attributes = @{ startDate = (Get-FakeDay -3); finishDate = (Get-FakeDay 10); timeFrame = 'current' } })
+          @{ id = 'i1'; path = 'Portfolio\R1\S1'; attributes = @{ startDate = (Get-FakeDay -17); finishDate = (Get-FakeDay -4); timeFrame = 'past' } },
+          @{ id = 'i2'; path = 'Portfolio\R1\S2'; attributes = @{ startDate = (Get-FakeDay -3); finishDate = (Get-FakeDay 10); timeFrame = 'current' } })
+        # Capacity was entered for the first sprint only.
+        Capacities  = @{
+          i1 = @{ teamMembers = @(@{ teamMember = @{ displayName = 'Avery Park' }; activities = @(@{ capacityPerDay = 6; name = 'Development' }) }) }
+          i2 = @{ teamMembers = @(@{ teamMember = @{ displayName = 'Avery Park' }; activities = @(@{ capacityPerDay = 0; name = '' }) }) }
+        }
         Boards      = @(@{ id = 'b1'; name = 'Backlog items' }, @{ id = 'b2'; name = 'Epics' })
         Columns     = @(
           @{ name = 'New'; columnType = 'incoming'; stateMappings = @{ 'Product Backlog Item' = 'New'; Bug = 'New' } },
-          @{ name = 'Code Review'; columnType = 'inProgress'; stateMappings = @{ 'Product Backlog Item' = 'Committed'; Bug = 'Committed' } },
+          @{ name = 'Code Review'; columnType = 'inProgress'; itemLimit = 3; stateMappings = @{ 'Product Backlog Item' = 'Committed'; Bug = 'Committed' } },
           @{ name = 'Done'; columnType = 'outgoing'; stateMappings = @{ 'Product Backlog Item' = 'Done'; Bug = 'Done' } })
       }
     }
@@ -277,6 +298,15 @@ $script:FakeRoutes = @(
   @{ P = '^https://vsaex\.dev\.azure\.com/contoso/_apis/userentitlements\?'; B = {
       @{ members = @(@{ user = @{ descriptor = 'aad.avery' }; accessLevel = @{ licenseDisplayName = 'Basic' }; lastAccessedDate = '2026-09-01T12:00:00Z' }); continuationToken = 'page2' } } }
 
+  # The Sprint Goal extension: one goal, for sprint i1 of team t1, and one of its other settings.
+  @{ P = '^https://extmgmt\.dev\.azure\.com/contoso/_apis/extensionmanagement/installedextensions\?'; B = {
+      Get-FakeValue @(@{ publisherId = 'ms'; extensionId = 'other' }, @{ publisherId = 'keesschollaart'; extensionId = 'sprint-goal'; installState = @{ flags = 'none' } }) } }
+  @{ P = '^https://extmgmt\.dev\.azure\.com/contoso/_apis/ExtensionManagement/InstalledExtensions/keesschollaart/sprint-goal/Data/Scopes/Default/Current/Collections/%24settings/Documents\?'; B = {
+      Get-FakeValue @(
+        @{ id = 'sprintConfig.i1t1'; value = @{ goal = 'Members can pay by phone'; goalAchieved = $true } },
+        @{ id = 'sprintConfig.i2t1'; value = @{ goal = ''; goalAchieved = $false } },
+        @{ id = 'telemetryOptOut'; value = $true }) } }
+
   @{ P = "$($graph)descriptors/(\w+)\?"; B = { @{ value = $script:FakeDescriptors[$Matches[1]] } } }
   @{ P = "$($graph)users\?scopeDescriptor=scp\.(p\d)"; B = {
       Get-FakeValue @($script:FakeProjects[$Matches[1]].ScopedUsers | ForEach-Object { $script:FakeUsers[$_] }) } }
@@ -303,6 +333,8 @@ $script:FakeRoutes = @(
   @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/WorkItems\?\$apply='; B = {
       $p = $script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }
       Get-FakeValue $p.WorkItemCounts } }
+  @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/WorkItems\?\$select=WorkItemId,'; B = {
+      Get-FakeValue ($script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }).RecentWork } }
   @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/WorkItems\?\$select=ChangedDate'; B = {
       $p = $script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }
       Get-FakeValue @(@{ ChangedDate = $p.LastChanged; WorkItemId = 1234; WorkItemType = 'Bug' }) } }
@@ -323,6 +355,7 @@ $script:FakeRoutes = @(
   @{ P = "$core(p\d)/(t\d)/_apis/work/teamsettings\?"; B = { $script:FakeProjects[$Matches[1]].TeamSettings[$Matches[2]].Settings } }
   @{ P = "$core(p\d)/(t\d)/_apis/work/teamsettings/teamfieldvalues\?"; B = { $script:FakeProjects[$Matches[1]].TeamSettings[$Matches[2]].FieldValues } }
   @{ P = "$core(p\d)/(t\d)/_apis/work/teamsettings/iterations\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].TeamSettings[$Matches[2]].Iterations } }
+  @{ P = "$core(p\d)/(t\d)/_apis/work/teamsettings/iterations/(i\d)/capacities\?"; B = { $script:FakeProjects[$Matches[1]].TeamSettings[$Matches[2]].Capacities[$Matches[3]] } }
   @{ P = "$core(p\d)/(t\d)/_apis/work/boards\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].TeamSettings[$Matches[2]].Boards } }
   @{ P = "$core(p\d)/(t\d)/_apis/work/boards/b1/columns\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].TeamSettings[$Matches[2]].Columns } }
   @{ P = "$core(p\d)/_apis/git/repositories\?"; B = { Get-FakeValue $script:FakeProjects[$Matches[1]].Repos } }

@@ -227,6 +227,17 @@ Describe 'A full assessment of a fake organization' {
       $section | Should -Contain '- **Areas:** teams own 1 of 3 area paths, directly or through a parent that includes its sub-areas. No area path is shared by two teams. 2 area paths belong to no team, holding 32 work items.'
     }
 
+    It 'says whether teams save sprint goals, without quoting one' {
+      (Get-Section 'Portfolio') | Should -Contain '- **Sprint goals:** The Sprint Goal extension is installed. Teams that saved a goal in the last 180 days: 1 of the 1 with sprints; with a goal for the sprint in progress: 0 of 1.'
+      $script:report | Should -Not -BeLike '*pay by phone*'
+    }
+
+    It 'shows how each team works, from what it finished lately' {
+      $section = Get-Section 'Portfolio'
+      $section | Should -Contain '| Portfolio Team | sprints, with WIP limits | 2 weeks | 1 of 2, 1 marked achieved | 1 of 2 | 3 | 1 |'
+      $section | Should -Contain '| Portfolio Team | 12 | 75% | 89% | 50% | 75% | 6 | 50% | 6.5 days |'
+    }
+
     It 'lists area paths with their teams and work items' {
       $section = Get-Section 'Portfolio'
       $section | Should -Contain '### Area paths (3)'

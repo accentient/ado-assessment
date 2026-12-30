@@ -45,6 +45,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   landscape for a section with a wide table, a cover page, table of contents, a confidential
   header, and page X of Y. Needs Word installed; without it the report is written as Markdown
   (`.md`) instead. The `.md` is also kept when `-OutputPath` names one.
+- *How each team works*, in both reports: per team, the items finished in the last 90 days, how many
+  were in a sprint, closed by its end, broken into tasks, and estimated, the median cycle time,
+  sprint length, capacity, and WIP limits. The anonymized report asks the AI to judge each team.
+- Sprint goals: whether the Sprint Goal extension is installed, and how many of each team's sprints
+  have a goal saved in it. Needs two more PAT scopes: Extensions (Read) and Extension Data (Read).
+- Anonymized report (`-AnonymizedReport`, or `$AnonymizedReport` in a client file): a Markdown copy
+  of the report with names replaced by aliases, and instructions for an AI to give its opinion of how
+  the teams work. Off by default.
 
 ### Changed
 
