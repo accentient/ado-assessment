@@ -971,13 +971,33 @@ function Get-ProjectWorkItems($ProjectRef, $Project) {
     # Counts by area and type (for teams, which own areas) and by type and parent type (for how
     # well the backlog hierarchy is used).
     $byArea = Invoke-AdoGet -Uri ($script:AnalyticsBase + "$encoded/_odata/v4.0-preview/WorkItems?`$apply=groupby((Area/AreaPath,WorkItemType),aggregate(`$count as Count))") -AllPages
-    $byParent = Invoke-AdoGet -Uri ($script:AnalyticsBase + "$encoded/_odata/v4.0-preview/WorkItems?`$apply=groupby((WorkItemType,Parent/WorkItemType),aggregate(`$count as Count))") -AllPages
+    # Asked of the organization, not the project: a query on one project does not see parents that
+    # are in another, as when Features live in a portfolio project, and reports them as missing.
+    $parentsEverywhere = $true; $unseen = $null
+    $quoted = [uri]::EscapeDataString(($ProjectRef.name -replace "'", "''"))
+    try {
+      $byParent = Invoke-AdoGet -Uri ($script:AnalyticsBase + "_odata/v4.0-preview/WorkItems?`$apply=filter(Project/ProjectName eq '$quoted')/groupby((WorkItemType,Parent/WorkItemType,Parent/Project/ProjectName),aggregate(`$count as Count))") -AllPages
+    } catch {
+      # Refused when the token's owner cannot read Analytics in every project.
+      $parentsEverywhere = $false
+      $byParent = Invoke-AdoGet -Uri ($script:AnalyticsBase + "$encoded/_odata/v4.0-preview/WorkItems?`$apply=groupby((WorkItemType,Parent/WorkItemType),aggregate(`$count as Count))") -AllPages
+      # The items do say that they have a parent, so count the ones whose parent did not show.
+      try {
+        $linked = Invoke-AdoGet -Uri ($script:AnalyticsBase + "$encoded/_odata/v4.0-preview/WorkItems?`$apply=filter(ParentWorkItemId ne null)/groupby((WorkItemType),aggregate(`$count as Count))") -AllPages
+        $unseen = @(foreach ($l in @($linked)) {
+            $seen = [int]((@(@($byParent) | Where-Object { $_.WorkItemType -eq $l.WorkItemType -and $_.Parent.WorkItemType }) | Measure-Object -Property Count -Sum).Sum)
+            if ([int]$l.Count -gt $seen) { [pscustomobject]@{ Type = [string]$l.WorkItemType; Count = [int]$l.Count - $seen } }
+          })
+      } catch { }
+    }
     [pscustomobject]@{
       ByType      = @($byType)
       LastChanged = $lastChanged
       LastItem    = $lastItem
       ByArea      = @($byArea | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Area = [string]$_.Area.AreaPath; Type = [string]$_.WorkItemType; Count = [int]$_.Count } })
-      ByParent    = @($byParent | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = [string]$_.WorkItemType; ParentType = $(if ($_.Parent) { [string]$_.Parent.WorkItemType } else { '' }); Count = [int]$_.Count } })
+      ByParent    = @($byParent | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = [string]$_.WorkItemType; ParentType = $(if ($_.Parent) { [string]$_.Parent.WorkItemType } else { '' }); Count = [int]$_.Count
+            Elsewhere = [bool]($_.Parent.Project.ProjectName -and $_.Parent.Project.ProjectName -ne $ProjectRef.name) } })
+      ParentsEverywhere = $parentsEverywhere; ParentsUnseen = $unseen
     }
   }
 
@@ -1025,6 +1045,8 @@ function Get-ProjectWorkItems($ProjectRef, $Project) {
     Iterations     = $iterations
     ByArea         = $(if ($counts) { $counts.ByArea } else { $null })
     ByParent       = $(if ($counts) { $counts.ByParent } else { $null })
+    ParentsEverywhere = $(if ($counts) { $counts.ParentsEverywhere } else { $null })
+    ParentsUnseen  = $(if ($counts) { , $counts.ParentsUnseen } else { $null })
   }
 }
 
@@ -1554,6 +1576,7 @@ function Get-ProjectTeamWork($ProjectRef, $Project) {
   $teams = @($setup.Teams | Where-Object { $_.AreaField -eq 'System.AreaPath' })
   $backlogTypes = @($setup.BacklogLevels | Where-Object { $_.Kind -eq 'requirement' } | ForEach-Object { $_.Types })
   $taskTypes = @($setup.BacklogLevels | Where-Object { $_.Kind -eq 'task' } | ForEach-Object { $_.Types })
+  $largeTypes = @($setup.BacklogLevels | Where-Object { $_.Kind -eq 'portfolio' } | ForEach-Object { $_.Types })
   $bugTypes = @($setup.BugTypes)
   if ($teams.Count -eq 0 -or $backlogTypes.Count -eq 0) { return $null }
 
@@ -1561,30 +1584,42 @@ function Get-ProjectTeamWork($ProjectRef, $Project) {
   $since = $now.Date.AddDays(-90)
   # Tasks are often closed well before their parent, so reach further back than the 90 days.
   $from = $now.ToUniversalTime().AddDays(-150).ToString('yyyy-MM-ddT00:00:00Z')
-  $types = @(@($backlogTypes) + $bugTypes + $taskTypes | Where-Object { $_ } | Select-Object -Unique)
+  $types = @(@($backlogTypes) + $bugTypes + $taskTypes + $largeTypes | Where-Object { $_ } | Select-Object -Unique)
   $typeFilter = ($types | ForEach-Object { "WorkItemType eq '$([uri]::EscapeDataString(($_ -replace "'", "''")))'" }) -join ' or '
   $base = $script:AnalyticsBase + [uri]::EscapeDataString($ProjectRef.name) + '/_odata/v4.0-preview/WorkItems'
   $fields = 'WorkItemId,WorkItemType,ParentWorkItemId,StateCategory,CompletedDate,CycleTimeDays'
-  $estimates = 'StoryPoints,Effort,Size,OriginalEstimate,RemainingWork,CompletedWork'
+  $estimates = @('StoryPoints', 'Effort', 'Size', 'OriginalEstimate', 'RemainingWork', 'CompletedWork')
   $rest = "&`$expand=Area(`$select=AreaPath),Iteration(`$select=IterationPath)" +
     "&`$filter=($typeFilter) and (CompletedDate ge $from or StateCategory eq 'InProgress' or StateCategory eq 'Resolved')"
-  $hasEstimates = $true
-  try { $items = Invoke-AdoGet -Uri ($base + "?`$select=$fields,$estimates" + $rest) -AllPages }
-  catch {
-    # An organization whose processes lack one of the estimate fields may refuse the query.
-    $hasEstimates = $false
-    $items = Invoke-AdoGet -Uri ($base + "?`$select=$fields" + $rest) -AllPages
+  $items = $null
+  while ($true) {
+    try { $items = Invoke-AdoGet -Uri ($base + "?`$select=$((@($fields) + $estimates) -join ',')" + $rest) -AllPages; break }
+    catch {
+      # Analytics refuses a field that no process in use has (such as Size outside CMMI) and
+      # names it. Drop that one and ask again; if it names none, do without estimates.
+      if ($estimates.Count -eq 0) { throw }
+      $answer = [regex]::Unescape([string](Get-AdoErrorBody $_))
+      $refused = @($estimates | Where-Object { $answer -match "'$_'" })
+      $estimates = @(if ($refused.Count -gt 0) { $estimates | Where-Object { $_ -notin $refused } })
+    }
   }
+  $hasEstimates = @($estimates | Where-Object { $_ -in 'StoryPoints', 'Effort', 'Size' }).Count -gt 0
+  $hasHours = @($estimates | Where-Object { $_ -in 'OriginalEstimate', 'RemainingWork', 'CompletedWork' }).Count -gt 0
 
   $sprints = @{}
   foreach ($i in @($wi.Iterations)) { if ($i -and $i.Days -and $i.Days -le 42) { $sprints[$i.Path] = $i } }
+  $newSum = {
+    @{ Done = 0; InSprint = 0; OnTime = 0; WithTasks = 0; Estimated = 0; Tasks = 0; TasksWithHours = 0; InProgress = 0; Shared = 0; Large = 0
+      Cycle = (New-Object System.Collections.Generic.List[double]) }
+  }
   $selected = @{}; $sums = [ordered]@{}
   foreach ($t in $teams) {
     $selected[$t.Name] = @{}
     foreach ($i in @($t.Iterations)) { if ($i) { $selected[$t.Name][$i.Path] = $true } }
-    $sums[$t.Name] = @{ Done = 0; InSprint = 0; OnTime = 0; WithTasks = 0; Estimated = 0; Tasks = 0; TasksWithHours = 0; InProgress = 0; Shared = 0
-      Cycle = (New-Object System.Collections.Generic.List[double]) }
+    $sums[$t.Name] = & $newSum
   }
+  # Work in an area several teams share, in an iteration none of them selected: nobody's in particular.
+  $pool = & $newSum
   $parentsOfTasks = New-Object 'System.Collections.Generic.HashSet[string]'
   foreach ($w in @($items)) { if ($w -and $w.WorkItemType -in $taskTypes -and $w.ParentWorkItemId) { [void]$parentsOfTasks.Add([string]$w.ParentWorkItemId) } }
 
@@ -1599,14 +1634,17 @@ function Get-ProjectTeamWork($ProjectRef, $Project) {
     # Teams that share an area are often told apart by sprints only one of them selected.
     if ($owners.Count -gt 1) {
       $byIteration = @($owners | Where-Object { $selected[$_.Name].ContainsKey($path) })
-      if ($byIteration.Count -gt 0) { $owners = $byIteration }
+      $owners = $byIteration
     }
+    $targets = @($owners | ForEach-Object { @{ Sum = $sums[$_.Name]; Bugs = $_.BugsBehavior -eq 'asRequirements' } })
+    if ($targets.Count -eq 0) { $targets = @(@{ Sum = $pool; Bugs = @($ownersOf[$area] | Where-Object { $_.BugsBehavior -eq 'asRequirements' }).Count -gt 0 }) }
     $completed = $null
     if ($w.CompletedDate) { $completed = ([datetime]$w.CompletedDate); if ($completed.Kind -eq [DateTimeKind]::Utc) { $completed = $completed.ToLocalTime() } }
     $isTask = $w.WorkItemType -in $taskTypes
-    foreach ($t in $owners) {
-      $s = $sums[$t.Name]
-      if (-not $isTask -and $w.WorkItemType -in $bugTypes -and $t.BugsBehavior -ne 'asRequirements') { continue }
+    foreach ($target in $targets) {
+      $s = $target.Sum
+      if ($w.WorkItemType -in $largeTypes) { if ($completed -and $completed -ge $since) { $s.Large++ }; continue }
+      if (-not $isTask -and $w.WorkItemType -in $bugTypes -and -not $target.Bugs) { continue }
       if (-not $completed) { if (-not $isTask) { $s.InProgress++ }; continue }
       if ($completed -lt $since) { continue }
       if ($isTask) {
@@ -1628,19 +1666,22 @@ function Get-ProjectTeamWork($ProjectRef, $Project) {
   }
 
   $today = $now.ToString('yyyy-MM-dd')
-  $rows = foreach ($t in $teams) {
-    $s = $sums[$t.Name]
+  $rows = foreach ($t in @($teams) + $null) {
+    # The last row, with no team, is the work that could not be tied to one.
+    $s = if ($t) { $sums[$t.Name] } else { $pool }
     $lengths = @(Get-RecentSprints $t.Iterations $today | Group-Object Days | Sort-Object Count -Descending | ForEach-Object { [pscustomobject]@{ Days = [int]$_.Name; Count = $_.Count } })
     [pscustomobject]@{
       Name = $t.Name; SprintLengths = $lengths; Capacity = $t.Capacity; Goals = $t.Goals
-      WipLimits = $(if ($t.Board) { @($t.Board.WipLimits) } else { $null })
+      WipLimits = $(if ($t -and $t.Board) { @($t.Board.WipLimits) } else { $null })
       Done = $s.Done; InSprint = $s.InSprint; OnTime = $s.OnTime; WithTasks = $s.WithTasks
       Estimated = $(if ($hasEstimates) { $s.Estimated } else { $null }); Tasks = $s.Tasks
-      TasksWithHours = $(if ($hasEstimates) { $s.TasksWithHours } else { $null })
-      CycleDays = (Get-MedianValue $s.Cycle.ToArray()); InProgress = $s.InProgress; Shared = $s.Shared
+      TasksWithHours = $(if ($hasHours) { $s.TasksWithHours } else { $null })
+      CycleDays = (Get-MedianValue $s.Cycle.ToArray()); InProgress = $s.InProgress; Shared = $s.Shared; Large = $s.Large
     }
   }
-  return [pscustomobject]@{ Teams = @($rows); SprintGoals = $setup.SprintGoals }
+  $unassigned = @($rows)[-1]
+  if ($unassigned.Done + $unassigned.InProgress + $unassigned.Tasks + $unassigned.Large -eq 0) { $unassigned = $null }
+  return [pscustomobject]@{ Teams = @(@($rows) | Select-Object -First $teams.Count); Unassigned = $unassigned; SprintGoals = $setup.SprintGoals }
 }
 
 function Get-ProjectExtras($ProjectRef, $Project) {
@@ -2107,7 +2148,7 @@ function Fmt-Share($Part, [int]$Whole) {
 function Get-WipLimitKind($Limits) {
   # Azure DevOps starts each in-progress column with a limit of 5, so all fives means untouched.
   if ($null -eq $Limits) { return '' }
-  $set = @($Limits | Where-Object { $_ -gt 0 })
+  $set = @($Limits | Where-Object { $_ -gt 0 -and $_ -lt 100 })      # 999 is a way of saying no limit
   if ($set.Count -eq 0) { return 'none' }
   if (@($set | Where-Object { $_ -ne 5 }).Count -eq 0) { return 'default' }
   return 'chosen'
@@ -2136,21 +2177,25 @@ function Get-TeamWorkLines($TeamWork) {
     $capacity = if ($lengths.Count -eq 0) { '' } elseif (-not $r.Capacity) { 'n/a' } else { "$($r.Capacity.Set) of $($r.Capacity.Checked)" }
     $goals = if ($TeamWork.SprintGoals -eq 'notInstalled') { 'not installed' } elseif (-not $r.Goals) { 'n/a' } elseif ($r.Goals.Checked -eq 0) { '' }
       else { "$($r.Goals.Set) of $($r.Goals.Checked)$(if ($r.Goals.Achieved -gt 0) { ", $($r.Goals.Achieved) marked achieved" })" }
-    $wip = switch (Get-WipLimitKind $r.WipLimits) { 'none' { 'none' } 'default' { '5 (the default)' } 'chosen' { @($r.WipLimits | Where-Object { $_ -gt 0 }) -join ', ' } default { 'n/a' } }
+    $wip = switch (Get-WipLimitKind $r.WipLimits) { 'none' { 'none' } 'default' { '5 (the default)' } 'chosen' { @($r.WipLimits | Where-Object { $_ -gt 0 -and $_ -lt 100 }) -join ', ' } default { 'n/a' } }
     "| $(MdCell $r.Name) | $(Get-TeamWorkStyle $r) | $length | $goals | $capacity | $wip | $($r.InProgress) |"
   }
   ''
   '**What each team finished in the last 90 days**'
   ''
-  '| Team | Items done | In a sprint | Closed by sprint end | Had tasks | Estimated | Tasks done | Tasks with hours | Median cycle time |'
-  '|:--|--:|--:|--:|--:|--:|--:|--:|--:|'
-  foreach ($r in $rows) {
+  '| Team | Items done | In a sprint | Closed by sprint end | Had tasks | Estimated | Tasks done | Tasks with hours | Median cycle time | Larger items done |'
+  '|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|'
+  foreach ($r in @($rows) + @($TeamWork.Unassigned | Where-Object { $_ })) {
     $cycle = if ($null -eq $r.CycleDays) { '' } else { ([double]$r.CycleDays).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) + ' days' }
-    "| $(MdCell $r.Name) | $($r.Done) | $(Fmt-Share $r.InSprint $r.Done) | $(Fmt-Share $r.OnTime $r.InSprint) | $(Fmt-Share $r.WithTasks $r.Done) | $(Fmt-Share $r.Estimated $r.Done) | $($r.Tasks) | $(Fmt-Share $r.TasksWithHours $r.Tasks) | $cycle |"
+    "| $(if ($r.Name) { MdCell $r.Name } else { '*No one team*' }) | $($r.Done) | $(Fmt-Share $r.InSprint $r.Done) | $(Fmt-Share $r.OnTime $r.InSprint) | $(Fmt-Share $r.WithTasks $r.Done) | $(Fmt-Share $r.Estimated $r.Done) | $($r.Tasks) | $(Fmt-Share $r.TasksWithHours $r.Tasks) | $cycle | $($r.Large) |"
   }
   ''
-  'Items are the requirement-level backlog items (stories or their equivalent), and bugs for teams that track them with requirements. *Looks like* is a rule of thumb: 70% or more of the items done were in a sprint (sprints), 30% or less (continuous flow), or in between (mixed). A sprint is a dated iteration of six weeks or less. *Closed by sprint end* is a share of the items in a sprint; an item moved to a later sprint counts for the later one, so carried-over work is hidden. *Sprints with a goal* counts the goals saved in the Sprint Goal extension for sprints of the last 180 days; goals kept anywhere else do not show. *Sprints with capacity* covers the current sprint and the one before it. Cycle time runs from first in progress to done.'
+  'Items are the requirement-level backlog items (stories or their equivalent), and bugs for teams that track them with requirements. *Looks like* is a rule of thumb: 70% or more of the items done were in a sprint (sprints), 30% or less (continuous flow), or in between (mixed). A sprint is a dated iteration of six weeks or less. *Closed by sprint end* is a share of the items in a sprint; an item moved to a later sprint counts for the later one, so carried-over work is hidden. *Sprints with a goal* counts the goals saved in the Sprint Goal extension for sprints of the last 180 days; goals kept anywhere else do not show. *Sprints with capacity* covers the current sprint and the one before it. Cycle time runs from first in progress to done. *Larger items done* are epics, features, and the like; a team that only finishes those works at the portfolio level and is not idle.'
   ''
+  if ($TeamWork.Unassigned) {
+    '*No one team* is work in an area that several teams share and in an iteration none of them selected, so nobody can say from here whose it was. Teams that share an area are told apart only by the sprints they selected, so their share *In a sprint* is high by construction: weigh it against the size of the *No one team* row.'
+    ''
+  }
   $shared = @($rows | Where-Object { $_.Shared -gt 0 })
   if ($shared.Count -gt 0) {
     "Some items sit in an area and a sprint that several teams share, so they count for each of them: $(($shared | ForEach-Object { "$(MdCell $_.Name) ($(Fmt-Share $_.Shared $_.Done))" }) -join ', '). Those teams cannot be told apart by these numbers."
@@ -2193,13 +2238,22 @@ function Get-PracticeNotes($Project) {
         $under = [int]((@($rows | Where-Object { $_.ParentType -in $parentTypes }) | Measure-Object -Property Count -Sum).Sum)
         # A custom level above the standard ones is often a separate queue, not a parent level.
         if ($under -eq 0 -and $parentLevel.Id -notlike 'Microsoft.*') { continue }
+        $away = [int]((@($rows | Where-Object { $_.ParentType -in $parentTypes -and $_.Elsewhere }) | Measure-Object -Property Count -Sum).Sum)
+        $where = if ($away -eq 0) { '' } elseif ($away -eq $under) { ', always in another project' } else { ", $(Fmt-Count $away) of them in another project" }
         $plural = Get-Plural $type
-        if ($under -eq $all) { $parts += "all $(Fmt-Count $all) $plural have $parentText as parent" }
+        if ($under -eq $all) { $parts += "all $(Fmt-Count $all) $plural have $parentText as parent$where" }
         elseif ($under -eq 0) { $parts += "none of the $(Fmt-Count $all) $plural has $parentText as parent" }
-        else { $parts += "$(Fmt-Count $under) of $(Fmt-Count $all) $plural ($([int][math]::Round(100.0 * $under / $all))%) have $parentText as parent" }
+        else { $parts += "$(Fmt-Count $under) of $(Fmt-Count $all) $plural ($([int][math]::Round(100.0 * $under / $all))%) have $parentText as parent$where" }
       }
     }
-    if ($parts.Count -gt 0) { $notes.Add("**Parent links:** " + ($parts -join '; ') + '.') }
+    $unseenText = ''
+    if ($wi.ParentsEverywhere -eq $false) {
+      $onLevels = @($levels | Select-Object -Skip 1 | ForEach-Object { $_.Types })
+      $hidden = @($wi.ParentsUnseen | Where-Object { $_ -and $_.Type -in $onLevels })
+      if ($null -eq $wi.ParentsUnseen) { $unseenText = ' Parents in other projects could not be read and count as missing.' }
+      elseif ($hidden.Count -gt 0) { $unseenText = ' Not counted, because the parent could not be read and is probably in another project: ' + (($hidden | ForEach-Object { "$(Fmt-Count $_.Count) $(Get-Plural $_.Type)" }) -join ', ') + '.' }
+    }
+    if ($parts.Count -gt 0) { $notes.Add("**Parent links:** " + ($parts -join '; ') + '.' + $unseenText) }
   }
 
   # Bugs
@@ -3108,7 +3162,7 @@ function ConvertTo-AnonymizedProject($Project, $Book) {
     # $null means the counts could not be read, which is not the same as none.
     $byArea = $null; $byParent = $null
     if ($null -ne $w.ByArea) { $byArea = @($w.ByArea | ForEach-Object { [pscustomobject]@{ Area = (Get-PathAlias $Book 'Area' $_.Area $name); Type = (& $type $_.Type); Count = $_.Count } }) }
-    if ($null -ne $w.ByParent) { $byParent = @($w.ByParent | ForEach-Object { [pscustomobject]@{ Type = (& $type $_.Type); ParentType = (& $type $_.ParentType); Count = $_.Count } }) }
+    if ($null -ne $w.ByParent) { $byParent = @($w.ByParent | ForEach-Object { [pscustomobject]@{ Type = (& $type $_.Type); ParentType = (& $type $_.ParentType); Count = $_.Count; Elsewhere = [bool]$_.Elsewhere } }) }
     $a.WorkItems = [pscustomobject]@{
       Types = @($w.Types | Where-Object { $_ } | ForEach-Object {
           [pscustomobject]@{
@@ -3119,7 +3173,8 @@ function ConvertTo-AnonymizedProject($Project, $Book) {
       AreaPaths = $w.AreaPaths; IterationPaths = $w.IterationPaths
       Areas = @($w.Areas | Where-Object { $_ } | ForEach-Object { & $node 'Area' $_ })
       Iterations = @($w.Iterations | Where-Object { $_ } | ForEach-Object { & $node 'Iteration' $_ })
-      ByArea = $byArea; ByParent = $byParent
+      ByArea = $byArea; ByParent = $byParent; ParentsEverywhere = $w.ParentsEverywhere
+      ParentsUnseen = $(if ($null -ne $w.ParentsUnseen) { , @($w.ParentsUnseen | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = (& $type $_.Type); Count = $_.Count } }) })
     }
   }
 
@@ -3156,17 +3211,21 @@ function ConvertTo-AnonymizedProject($Project, $Book) {
   }
 
   if ($p.TeamWork) {
+    $teamWork = {
+      param($r)
+      [pscustomobject]@{
+        Name = $(if ($r.Name) { & $team $r.Name }); SprintLengths = @($r.SprintLengths | ForEach-Object { [pscustomobject]@{ Days = $_.Days; Count = $_.Count } })
+        Capacity = $(if ($r.Capacity) { [pscustomobject]@{ Set = $r.Capacity.Set; Checked = $r.Capacity.Checked } })
+        Goals = $(if ($r.Goals) { [pscustomobject]@{ Checked = $r.Goals.Checked; Set = $r.Goals.Set; Achieved = $r.Goals.Achieved; Current = [bool]$r.Goals.Current } })
+        WipLimits = $(if ($null -ne $r.WipLimits) { , @($r.WipLimits | ForEach-Object { [int]$_ }) })
+        Done = $r.Done; InSprint = $r.InSprint; OnTime = $r.OnTime; WithTasks = $r.WithTasks; Estimated = $r.Estimated
+        Tasks = $r.Tasks; TasksWithHours = $r.TasksWithHours; CycleDays = $r.CycleDays; InProgress = $r.InProgress; Shared = $r.Shared; Large = $r.Large
+      }
+    }
     $a.TeamWork = [pscustomobject]@{
       SprintGoals = (Select-Known $p.TeamWork.SprintGoals @('installed', 'disabled', 'notInstalled', 'notReadable'))
-      Teams = @($p.TeamWork.Teams | Where-Object { $_ } | ForEach-Object {
-          [pscustomobject]@{
-            Name = (& $team $_.Name); SprintLengths = @($_.SprintLengths | ForEach-Object { [pscustomobject]@{ Days = $_.Days; Count = $_.Count } })
-            Capacity = $(if ($_.Capacity) { [pscustomobject]@{ Set = $_.Capacity.Set; Checked = $_.Capacity.Checked } })
-            Goals = $(if ($_.Goals) { [pscustomobject]@{ Checked = $_.Goals.Checked; Set = $_.Goals.Set; Achieved = $_.Goals.Achieved; Current = [bool]$_.Goals.Current } })
-            WipLimits = $(if ($null -ne $_.WipLimits) { , @($_.WipLimits | ForEach-Object { [int]$_ }) })
-            Done = $_.Done; InSprint = $_.InSprint; OnTime = $_.OnTime; WithTasks = $_.WithTasks; Estimated = $_.Estimated
-            Tasks = $_.Tasks; TasksWithHours = $_.TasksWithHours; CycleDays = $_.CycleDays; InProgress = $_.InProgress; Shared = $_.Shared
-          } })
+      Teams = @($p.TeamWork.Teams | Where-Object { $_ } | ForEach-Object { & $teamWork $_ })
+      Unassigned = $(if ($p.TeamWork.Unassigned) { & $teamWork $p.TeamWork.Unassigned })
     }
   }
 

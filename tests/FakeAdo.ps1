@@ -136,7 +136,8 @@ $script:FakeProjects = @{
       @{ Area = @{ AreaPath = 'Portfolio\B' }; WorkItemType = 'Risk'; Count = 2 }
     )
     WorkItemsByParent = @(
-      @{ WorkItemType = 'Product Backlog Item'; Parent = @{ WorkItemType = 'Epic' }; Count = 60 },
+      @{ WorkItemType = 'Product Backlog Item'; Parent = @{ WorkItemType = 'Epic'; Project = @{ ProjectName = 'Portfolio' } }; Count = 40 },
+      @{ WorkItemType = 'Product Backlog Item'; Parent = @{ WorkItemType = 'Epic'; Project = @{ ProjectName = 'Strategy' } }; Count = 20 },
       @{ WorkItemType = 'Product Backlog Item'; Count = 60 },
       @{ WorkItemType = 'Task'; Parent = @{ WorkItemType = 'Product Backlog Item' }; Count = 400 },
       @{ WorkItemType = 'Bug'; Count = 30 },
@@ -154,6 +155,7 @@ $script:FakeProjects = @{
         @{ WorkItemId = 100 + $_; WorkItemType = 'Task'; ParentWorkItemId = $_; StateCategory = 'Completed'; CompletedDate = (Get-FakeDay -7)
           CompletedWork = $(if ($_ -le 3) { 4 } else { $null }); Area = @{ AreaPath = 'Portfolio\A' }; Iteration = @{ IterationPath = 'Portfolio\R1\S1' } }
       }
+      @{ WorkItemId = 200; WorkItemType = 'Epic'; StateCategory = 'Completed'; CompletedDate = (Get-FakeDay -6); Area = @{ AreaPath = 'Portfolio\A' }; Iteration = @{ IterationPath = 'Portfolio' } }
       @{ WorkItemId = 201; WorkItemType = 'Bug'; StateCategory = 'Completed'; CompletedDate = (Get-FakeDay -120); Area = @{ AreaPath = 'Portfolio\A' }; Iteration = @{ IterationPath = 'Portfolio' } }
       @{ WorkItemId = 202; WorkItemType = 'Bug'; StateCategory = 'Completed'; CompletedDate = (Get-FakeDay -6); Area = @{ AreaPath = 'Portfolio\B' }; Iteration = @{ IterationPath = 'Portfolio' } }
       @{ WorkItemId = 203; WorkItemType = 'Bug'; StateCategory = 'InProgress'; Area = @{ AreaPath = 'Portfolio\A' }; Iteration = @{ IterationPath = 'Portfolio\R1\S2' } }
@@ -327,7 +329,7 @@ $script:FakeRoutes = @(
   @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/WorkItems\?\$apply=groupby\(\(Area/AreaPath,'; B = {
       $p = $script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }
       Get-FakeValue $p.WorkItemsByArea } }
-  @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/WorkItems\?\$apply=groupby\(\(WorkItemType,Parent/'; B = {
+  @{ P = '^https://analytics\.dev\.azure\.com/contoso/_odata/v4\.0-preview/WorkItems\?\$apply=filter\(Project/ProjectName eq ''(\w+)''\)/groupby\(\(WorkItemType,Parent/WorkItemType,Parent/Project/'; B = {
       $p = $script:FakeProjects.Values | Where-Object { $_.Detail.name -eq $Matches[1] }
       Get-FakeValue $p.WorkItemsByParent } }
   @{ P = '^https://analytics\.dev\.azure\.com/contoso/(\w+)/_odata/v4\.0-preview/WorkItems\?\$apply='; B = {

@@ -614,6 +614,7 @@ Describe 'How each team works' {
     @{ Share = 14; Limits = @(5, 5); Text = 'sprints' }
     @{ Share = 6;  Limits = @(0, 0); Text = 'continuous flow' }
     @{ Share = 6;  Limits = @(3, 5); Text = 'continuous flow, with WIP limits' }
+    @{ Share = 14; Limits = @(999);  Text = 'sprints' }
     @{ Share = 10; Limits = $null;   Text = 'mixed' }
   ) {
     Get-TeamWorkStyle ([pscustomobject]@{ Done = 20; InSprint = $Share; WipLimits = $Limits }) | Should -Be $Text
@@ -627,6 +628,34 @@ Describe 'How each team works' {
     Get-MedianValue @(9, 1, 2) | Should -Be 2
     Get-MedianValue @(4, 1, 2, 9) | Should -Be 3
     Get-MedianValue @() | Should -BeNullOrEmpty
+  }
+
+  It 'drops only the estimate field Analytics refuses' {
+    $script:AnalyticsBase = 'https://analytics.dev.azure.com/contoso/'
+    Mock Invoke-AdoGet {
+      if ($Uri -match ',Size') { throw (New-FakeHttpError 400 "VS403522: The property 'Size' is not available on the specified Project(s).") }
+      [pscustomobject]@{ WorkItemId = 1; WorkItemType = 'User Story'; StoryPoints = 5; CompletedDate = (Get-Date).AddDays(-2).ToString('o')
+        Area = [pscustomobject]@{ AreaPath = 'P' }; Iteration = [pscustomobject]@{ IterationPath = 'P' } }
+    }
+    $team = [pscustomobject]@{ Name = 'Red'; AreaField = 'System.AreaPath'; Areas = @([pscustomobject]@{ Path = 'P'; IncludeChildren = $true }); Iterations = @(); BugsBehavior = 'off'; Board = $null }
+    $work = Get-ProjectTeamWork ([pscustomobject]@{ name = 'P' }) ([pscustomobject]@{
+        WorkItems = [pscustomobject]@{ ByArea = @(); Iterations = @() }
+        TeamSetup = [pscustomobject]@{ Teams = @($team); BugTypes = @('Bug'); BacklogLevels = @([pscustomobject]@{ Kind = 'requirement'; Types = @('User Story') }) } })
+    $work.Teams[0].Estimated | Should -Be 1
+    $work.Teams[0].TasksWithHours | Should -Be 0
+    Should -Invoke Invoke-AdoGet -Times 2 -Exactly
+  }
+
+  It 'says so when parents in other projects cannot be read' {
+    $levels = @([pscustomobject]@{ Id = 'Microsoft.F'; Name = 'Features'; Kind = 'portfolio'; Types = @('Feature'); Visible = $true; VisibleTeams = 1 }, [pscustomobject]@{ Id = 'Microsoft.R'; Name = 'Stories'; Kind = 'requirement'; Types = @('User Story'); Visible = $true; VisibleTeams = 1 })
+    $project = [pscustomobject]@{ TeamSetup = [pscustomobject]@{ Teams = @(); BacklogLevels = $levels }
+        WorkItems = [pscustomobject]@{ ParentsEverywhere = $false; ByParent = @([pscustomobject]@{ Type = 'User Story'; ParentType = ''; Count = 9; Elsewhere = $false }) } }
+    $notes = Get-PracticeNotes $project
+    ($notes -join "`n") | Should -BeLike '*none of the 9 User Stories has a Feature as parent. Parents in other projects could not be read*'
+    $project.WorkItems | Add-Member ParentsUnseen @([pscustomobject]@{ Type = 'User Story'; Count = 1200 })
+    (Get-PracticeNotes $project) -join "`n" | Should -BeLike '*probably in another project: 1,200 User Stories.'
+    $project.WorkItems.ParentsUnseen = @()
+    (Get-PracticeNotes $project) -join "`n" | Should -BeLike '*has a Feature as parent.'
   }
 
   Context 'teams that share an area' {
@@ -652,18 +681,25 @@ Describe 'How each team works' {
       $script:work = Get-ProjectTeamWork ([pscustomobject]@{ name = 'P' }) $script:sharedProject
     }
 
-    It 'tells them apart by the sprints each selected, and counts the rest for both' {
+    It 'tells them apart by the sprints each selected, and keeps the rest apart' {
       $red, $blue = $script:work.Teams
-      $red.Done, $red.InSprint, $red.OnTime, $red.Shared | Should -Be @(3, 2, 2, 1)
-      $blue.Done, $blue.InSprint, $blue.Shared | Should -Be @(1, 0, 1)      # its bugs are tracked as tasks
-      (Get-TeamWorkLines $script:work) -join "`n" | Should -BeLike '*count for each of them: Red (33%), Blue (100%)*'
+      $red.Done, $red.InSprint, $red.OnTime, $red.Shared | Should -Be @(2, 2, 2, 0)
+      $blue.Done, $blue.InSprint, $blue.Shared | Should -Be @(0, 0, 0)      # its bugs are tracked as tasks
+      $script:work.Unassigned.Done | Should -Be 1
+      Get-TeamWorkLines $script:work | Should -Contain '| *No one team* | 1 | 0% |  | 0% | n/a | 0 | n/a |  | 0 |'
     }
 
     It 'still counts the items when the estimate fields are refused' {
       $script:work.Teams[0].Estimated | Should -BeNullOrEmpty
-      Get-TeamWorkLines $script:work | Should -Contain '| Red | 3 | 67% | 100% | 0% | n/a | 0 | n/a |  |'
+      Get-TeamWorkLines $script:work | Should -Contain '| Red | 2 | 100% | 100% | 0% | n/a | 0 | n/a |  | 0 |'
       Should -Invoke Invoke-AdoGet -Times 2 -Exactly -Scope Context
       Should -Invoke Invoke-AdoGet -Scope Context -ParameterFilter { $Uri -match "Dev(''|%27%27)s%20Story" -and $Uri.Length -lt 3000 }
+    }
+
+    It 'counts an item for each team that selected its sprint, and says so' {
+      $script:sharedProject.TeamSetup.Teams[1].Iterations = $script:sharedProject.TeamSetup.Teams[0].Iterations
+      $both = Get-ProjectTeamWork ([pscustomobject]@{ name = 'P' }) $script:sharedProject
+      (Get-TeamWorkLines $both) -join "`n" | Should -BeLike '*count for each of them: Red (100%), Blue (100%)*'
     }
   }
 }

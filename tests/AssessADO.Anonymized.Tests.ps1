@@ -50,7 +50,7 @@ Describe 'The anonymized report' {
   It 'holds no name from the organization' {
     foreach ($name in 'contoso', 'fabrikam', 'Portfolio Team', 'Portfolio\', '$/Legacy', 'Avery', 'Blake', 'Chen', 'Evans', 'ghost', 'aad.', '@', 'client-pat',
       'Offshore Contractors', 'Release Approvers', 'R1', 'S2', 'Code Review (', 'web', 'archive', 'Deploy web', 'Release-7', 'Release 0', 'Nightly regression',
-      'org-feed', 'left-pad', 'shared-lib', 'azure-prod', 'Bug 1234', 'dev.azure.com', 'VS403527', 'TF400409', 'pay by phone', 'Portfolio planning') {
+      'org-feed', 'left-pad', 'shared-lib', 'azure-prod', 'Bug 1234', 'dev.azure.com', 'VS403527', 'TF400409', 'pay by phone', 'Strategy', 'Portfolio planning') {
       $script:text.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) | Should -Be -1 -Because "'$name' is the client's"
     }
   }
@@ -64,7 +64,7 @@ Describe 'The anonymized report' {
     $script:lines | Should -Contain '| Bug | n/a | 30 | 30 |'
     $script:lines | Should -Contain '| Product Backlog Item | 100 | 20 | **120** |'
     $script:lines | Should -Contain '| Contributors | 4 | 2 |  |'
-    $script:lines | Should -Contain '- **Parent links:** 60 of 120 Product Backlog Items (50%) have an Epic as parent; all 400 Tasks have a Product Backlog Item as parent.'
+    $script:lines | Should -Contain '- **Parent links:** 60 of 120 Product Backlog Items (50%) have an Epic as parent, 20 of them in another project; all 400 Tasks have a Product Backlog Item as parent.'
     $script:text | Should -Match '(?m)^\| Test plan 2 \(release\) \| Inactive \| 1 \| 3 \| 2026-01-01 \| 2026-03-31 \| 2026-04-01 \|'
   }
 
@@ -79,7 +79,7 @@ Describe 'The anonymized report' {
 
   It 'shows how each team works, and asks the AI to judge it' {
     $script:lines | Should -Contain '| Team 1 | sprints, with WIP limits | 2 weeks | 1 of 2, 1 marked achieved | 1 of 2 | 3 | 1 |'
-    $script:lines | Should -Contain '| Team 1 | 12 | 75% | 89% | 50% | 75% | 6 | 50% | 6.5 days |'
+    $script:lines | Should -Contain '| Team 1 | 12 | 75% | 89% | 50% | 75% | 6 | 50% | 6.5 days | 1 |'
     $script:text | Should -BeLike '*`*`*How each team works`*`*: a table with one row per team*'
   }
 

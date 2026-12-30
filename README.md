@@ -96,8 +96,8 @@ They are left out, as are team groups, which appear under Teams.
 *How each team works* reads a dated iteration of six weeks or less as a sprint. Its *Looks like*
 column is a rule of thumb: 70% or more of the finished items in a sprint reads as sprints, 30% or
 less as continuous flow, and anything between as mixed. When teams share an area path, an item goes
-to the team that selected its iteration; if that does not settle it, it counts for each of them and
-the report says so. The section is left out when Analytics cannot be read.
+to the team that selected its iteration. If several did, it counts for each of them and the report
+says so; if none did, it goes in a *No one team* row. The section is left out when Analytics cannot be read.
 
 Sprint goals are read from the [Sprint Goal](https://marketplace.visualstudio.com/items?itemName=keesschollaart.sprint-goal)
 extension: how many of a team's sprints in the last 180 days have a goal, and how many were marked

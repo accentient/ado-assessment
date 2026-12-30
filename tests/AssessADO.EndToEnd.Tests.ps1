@@ -213,7 +213,7 @@ Describe 'A full assessment of a fake organization' {
       $section = Get-Section 'Portfolio'
       $section | Should -Contain '**How the teams work**'
       $section | Should -Contain '- **Backlog levels:** Epics (Epic), then Backlog items (Product Backlog Item), then Tasks (Task).'
-      $section | Should -Contain '- **Parent links:** 60 of 120 Product Backlog Items (50%) have an Epic as parent; all 400 Tasks have a Product Backlog Item as parent.'
+      $section | Should -Contain '- **Parent links:** 60 of 120 Product Backlog Items (50%) have an Epic as parent, 20 of them in another project; all 400 Tasks have a Product Backlog Item as parent.'
       $section | Should -Contain '- **Bugs:** the team tracks bugs on the backlog with Backlog items.'
       $section | Should -Contain '- **Tasks:** every team has Tasks in its area paths.'
       $section | Should -Contain '- **Boards:** every team has added or renamed columns on the Backlog items board (Code Review).'
@@ -235,7 +235,7 @@ Describe 'A full assessment of a fake organization' {
     It 'shows how each team works, from what it finished lately' {
       $section = Get-Section 'Portfolio'
       $section | Should -Contain '| Portfolio Team | sprints, with WIP limits | 2 weeks | 1 of 2, 1 marked achieved | 1 of 2 | 3 | 1 |'
-      $section | Should -Contain '| Portfolio Team | 12 | 75% | 89% | 50% | 75% | 6 | 50% | 6.5 days |'
+      $section | Should -Contain '| Portfolio Team | 12 | 75% | 89% | 50% | 75% | 6 | 50% | 6.5 days | 1 |'
     }
 
     It 'lists area paths with their teams and work items' {
